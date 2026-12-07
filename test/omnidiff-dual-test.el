@@ -1918,5 +1918,477 @@
               (omnidiff-dual-close sess nil)))
         (set-frame-width (selected-frame) orig-width)))))
 
+(defun omnidiff-dual-test--overlays-by-kind (buf kind)
+  "Return all `omnidiff-dual' overlays of KIND in BUF."
+  (with-current-buffer buf
+    (save-restriction
+      (widen)
+      (cl-remove-if-not
+       (lambda (ov)
+         (and (overlay-get ov 'omnidiff-dual-ov)
+              (eq (overlay-get ov 'omnidiff-dual-kind) kind)))
+       (overlays-in (point-min) (point-max))))))
+
+(ert-deftest omnidiff-dual-test/link-map-blocks-slits-and-moves ()
+  "Link blocks pair updates, anchored inline edits, pure slits, and moves cleanly."
+  (omnidiff-test--with-buffer-cleanup
+    (let* ((before-src (concat "local defaults = {\n"         ; 0
+                               "  retries = 3,\n"             ; 1 update -> 1
+                               "  delay_ms = 200,\n"          ; 2 unchanged
+                               "  jitter = false,\n"          ; 3 update -> 4 (after insert at 3)
+                               "}\n"                          ; 4 unchanged
+                               "function sleep(ms)\n"         ; 5 delete 5..8 -> slit at 6
+                               "  wait(ms)\n"                 ; 6
+                               "end\n"                        ; 7
+                               "keep_inline(a)\n"             ; 8 anchored inline insert -> 6
+                               "move_me()\n"))                ; 9 move -> 8
+           (after-src  (concat "local defaults = {\n"         ; 0
+                               "  retries = 5,\n"             ; 1
+                               "  delay_ms = 200,\n"          ; 2
+                               "  max_delay = 5000,\n"        ; 3 pure insert (slit b=[3,3))
+                               "  jitter = true,\n"           ; 4
+                               "}\n"                          ; 5
+                               "keep_inline(a, b)\n"          ; 6 anchored inline insert
+                               "tail_keep()\n"                ; 7 pure insert
+                               "move_me()\n"))                ; 8 move from b=9
+           (mt-b (make-omnidiff-json-range :start-row 8 :start-col 0 :end-row 8 :end-col 9))
+           (mt-a (make-omnidiff-json-range :start-row 9 :start-col 0 :end-row 9 :end-col 9))
+           (jdiff (make-omnidiff-json-diff
+                   :before (make-omnidiff-json-side
+                            :path "a.lua"
+                            :hunks (list (omnidiff-test--make-hunk 'update 1 12 1 13)
+                                         (omnidiff-test--make-hunk 'update 3 11 3 16)
+                                         (omnidiff-test--make-hunk 'delete 5 0 7 3)
+                                         (omnidiff-test--make-hunk 'move 9 0 9 9 mt-b)))
+                   :after (make-omnidiff-json-side
+                           :path "a.lua"
+                           :hunks (list (omnidiff-test--make-hunk 'update 1 12 1 13)
+                                        (omnidiff-test--make-hunk 'insert 3 0 3 19)
+                                        (omnidiff-test--make-hunk 'update 4 11 4 15)
+                                        (omnidiff-test--make-hunk 'insert 6 13 6 16)
+                                        (omnidiff-test--make-hunk 'insert 7 0 7 11)
+                                        (omnidiff-test--make-hunk 'move 8 0 8 9 mt-a)))))
+           (sess (omnidiff-dual-open :before-source before-src
+                                     :after-source after-src
+                                     :display-path "a.lua"
+                                     :json-diff jdiff))
+           (blocks (omnidiff-dual--session-link-blocks sess)))
+      (should blocks)
+      ;; 1. Paired update on row 1 <-> row 1.
+      (should (cl-some (lambda (b)
+                         (and (eq (omnidiff-dual--link-block-op b) 'update)
+                              (= (omnidiff-dual--link-block-b0 b) 1)
+                              (= (omnidiff-dual--link-block-b1 b) 2)
+                              (= (omnidiff-dual--link-block-a0 b) 1)
+                              (= (omnidiff-dual--link-block-a1 b) 2)))
+                       blocks))
+      ;; 2. Pure insert on AFTER row 3 tapers to BEFORE slit [3, 3) and stays
+      ;;    distinct from the adjacent update on row 3 <-> row 4.
+      (should (cl-some (lambda (b)
+                         (and (eq (omnidiff-dual--link-block-op b) 'insert)
+                              (= (omnidiff-dual--link-block-b0 b) 3)
+                              (= (omnidiff-dual--link-block-b1 b) 3)
+                              (= (omnidiff-dual--link-block-a0 b) 3)
+                              (= (omnidiff-dual--link-block-a1 b) 4)))
+                       blocks))
+      (should (cl-some (lambda (b)
+                         (and (eq (omnidiff-dual--link-block-op b) 'update)
+                              (= (omnidiff-dual--link-block-b0 b) 3)
+                              (= (omnidiff-dual--link-block-b1 b) 4)
+                              (= (omnidiff-dual--link-block-a0 b) 4)
+                              (= (omnidiff-dual--link-block-a1 b) 5)))
+                       blocks))
+      ;; 3. Pure delete on BEFORE rows 5..7 tapers to AFTER slit [6, 6).
+      (should (cl-some (lambda (b)
+                         (and (eq (omnidiff-dual--link-block-op b) 'delete)
+                              (= (omnidiff-dual--link-block-b0 b) 5)
+                              (= (omnidiff-dual--link-block-b1 b) 8)
+                              (= (omnidiff-dual--link-block-a0 b) 6)
+                              (= (omnidiff-dual--link-block-a1 b) 6)))
+                       blocks))
+      ;; 4. Skeleton-anchored inline insert connects BEFORE [8, 9) <-> AFTER [6, 7)
+      ;;    as a full 1-line ribbon instead of a 0-height slit.
+      (should (cl-some (lambda (b)
+                         (and (eq (omnidiff-dual--link-block-op b) 'insert)
+                              (= (omnidiff-dual--link-block-b0 b) 8)
+                              (= (omnidiff-dual--link-block-b1 b) 9)
+                              (= (omnidiff-dual--link-block-a0 b) 6)
+                              (= (omnidiff-dual--link-block-a1 b) 7)))
+                       blocks))
+      ;; 5. Semantic move connects BEFORE [9, 10) <-> AFTER [8, 9).
+      (should (cl-some (lambda (b)
+                         (and (eq (omnidiff-dual--link-block-op b) 'move)
+                              (= (omnidiff-dual--link-block-b0 b) 9)
+                              (= (omnidiff-dual--link-block-b1 b) 10)
+                              (= (omnidiff-dual--link-block-a0 b) 8)
+                              (= (omnidiff-dual--link-block-a1 b) 9)))
+                       blocks))
+      (omnidiff-dual-close sess nil))))
+
+(ert-deftest omnidiff-dual-test/link-map-gui-3pane-svg-click-toggle-and-cleanup ()
+  "GUI link map builds 3 panes, renders SVG Bezier curves, handles clicks & teardown."
+  (omnidiff-test--with-buffer-cleanup
+    (let* ((orig-width (frame-width (selected-frame)))
+           (omnidiff-dual-layout 'dual)
+           (omnidiff-dual-show-link-map t)
+           (omnidiff-dual-link-map-width 6)
+           (omnidiff-dual-link-map-style 'band)
+           (omnidiff-dual-link-map-line-numbers 'outer)
+           (omnidiff-dual-fold-unchanged nil)
+           (before-src (concat "line0\n"
+                               "old_val = 1\n"
+                               "deleted_a()\n"
+                               "deleted_b()\n"
+                               "keep_mid\n"
+                               "moved_fn()\n"))
+           (after-src  (concat "line0\n"
+                               "new_val = 2\n"
+                               "inserted_x()\n"
+                               "keep_mid\n"
+                               "moved_fn()\n"))
+           (mt-b (make-omnidiff-json-range :start-row 4 :start-col 0 :end-row 4 :end-col 10))
+           (mt-a (make-omnidiff-json-range :start-row 5 :start-col 0 :end-row 5 :end-col 10))
+           (jdiff (make-omnidiff-json-diff
+                   :before (make-omnidiff-json-side
+                            :path "demo.py" :language "Python"
+                            :hunks (list (omnidiff-test--make-hunk 'update 1 10 1 11)
+                                         (omnidiff-test--make-hunk 'delete 2 0 3 11)
+                                         (omnidiff-test--make-hunk 'move 5 0 5 10 mt-b)))
+                   :after (make-omnidiff-json-side
+                           :path "demo.py" :language "Python"
+                           :hunks (list (omnidiff-test--make-hunk 'update 1 10 1 11)
+                                        (omnidiff-test--make-hunk 'insert 2 0 2 12)
+                                        (omnidiff-test--make-hunk 'move 4 0 4 10 mt-a)))))
+           (created-svgs nil))
+      (should (eq (keymap-lookup omnidiff-dual-mode-map "L")
+                  #'omnidiff-dual-toggle-link-map))
+      (unwind-protect
+          (progn
+            (set-frame-width (selected-frame) 140)
+            (cl-letf (((symbol-function 'omnidiff-dual--link-map-capable-p) (lambda () t))
+                      ((symbol-function 'omnidiff-dual--link-map-bridge-metrics)
+                       (lambda (_w) (list 48 320 16)))
+                      ((symbol-function 'omnidiff-dual--measure-pane-geometry)
+                       (lambda (pane _bridge-top)
+                         (let* ((buf (omnidiff-dual--pane-buf pane))
+                                (starts (omnidiff-dual--pane-line-starts pane))
+                                (n (omnidiff-dual--logical-line-count buf starts)))
+                           (list :buf buf :win (omnidiff-dual--pane-win pane)
+                                 :starts starts :starts-len (length starts)
+                                 :safe-starts t :num-lines n :pmax (with-current-buffer buf (point-max))
+                                 :y-off 0 :win-h 320 :ws 1 :we (with-current-buffer buf (point-max))
+                                 :top-row 0 :bot-row (max 0 (1- n))
+                                 :top-y 0 :bot-y-end (* n 16) :line-h 16))))
+                      ((symbol-function 'omnidiff-dual--link-row-y)
+                       (lambda (_geom row edge)
+                         (+ (* row 16) (if (eq edge 'bot) 16 0))))
+                      ((symbol-function 'omnidiff-dual--link-map-create-svg-image)
+                       (lambda (svg)
+                         (push svg created-svgs)
+                         (list 'image :type 'svg :data svg :scale 1 :ascent 0 :margin 0))))
+              (let* ((sess (omnidiff-dual-open :before-source before-src
+                                               :after-source after-src
+                                               :display-path "demo.py"
+                                               :json-diff jdiff))
+                     (bb (omnidiff-dual-session-before-buf sess))
+                     (ab (omnidiff-dual-session-after-buf sess))
+                     (mwin (omnidiff-dual--session-bridge-win sess))
+                     (mbuf (omnidiff-dual--session-bridge-buf sess)))
+                ;; 1. 3-window layout created with dedicated non-selectable bridge window.
+                (should (window-live-p mwin))
+                (should (buffer-live-p mbuf))
+                (should (= (length (window-list)) 3))
+                (should (window-dedicated-p mwin))
+                (should (window-parameter mwin 'no-other-window))
+                ;; 2. Band washes, borders, slits, and right-margin line numbers applied.
+                (should (> (length (omnidiff-dual-test--overlays-by-kind bb 'link-block)) 0))
+                (should (> (length (omnidiff-dual-test--overlays-by-kind bb 'link-edge)) 0))
+                (should (> (length (omnidiff-dual-test--overlays-by-kind ab 'link-block)) 0))
+                ;; Token overlays remain untouched and non-extending.
+                (should (> (length (omnidiff-test--token-overlays ab)) 0))
+                ;; 3. Render SVG synchronously and inspect Bezier geometry + hitboxes.
+                (omnidiff-dual--update-link-map sess t)
+                (should (> (length (omnidiff-dual-test--overlays-by-kind ab 'right-lineno)) 0))
+                (should created-svgs)
+                (let ((svg (car created-svgs))
+                      (hbs (omnidiff-dual--session-link-map-hitboxes sess)))
+                  (should (string-prefix-p "<svg xmlns=\"http://www.w3.org/2000/svg\"" svg))
+                  (should (string-search "<path d=\"M 0 " svg))
+                  (should (string-search " C " svg))
+                  (should (> (length hbs) 0))
+                  ;; Click on the last stop's hitbox jumps to that stop cleanly.
+                  (let* ((target-hb (car (last hbs)))
+                         (target-idx (nth 4 target-hb))
+                         (mid-y (/ (+ (nth 0 target-hb) (nth 1 target-hb)
+                                      (nth 2 target-hb) (nth 3 target-hb))
+                                   4.0)))
+                    (should (integerp target-idx))
+                    (let* ((click-xy (cons (/ (omnidiff-dual--session-link-map-w sess) 2)
+                                           mid-y))
+                           (ev (list 'mouse-1
+                                     (list mwin 1 click-xy 0 nil 1 click-xy
+                                           nil click-xy (cons 48 320)))))
+                      (omnidiff-dual--link-map-click ev)
+                      (should (= (omnidiff-dual--session-stop-index sess) target-idx)))))
+                ;; 4. `L' toggles link map OFF cleanly -> 2 panes, zero bridge/link overlays.
+                (with-current-buffer ab
+                  (should-not (omnidiff-dual-toggle-link-map)))
+                (should-not (omnidiff-dual--session-show-link-map sess))
+                (should-not (window-live-p mwin))
+                (should-not (buffer-live-p mbuf))
+                (should (= (length (window-list)) 2))
+                (should-not (omnidiff-dual-test--overlays-by-kind bb 'link-block))
+                (should-not (omnidiff-dual-test--overlays-by-kind ab 'link-block))
+                (should-not (omnidiff-dual-test--overlays-by-kind ab 'right-lineno))
+                ;; 5. `L' toggles link map back ON -> restores 3 panes cleanly.
+                (with-current-buffer ab
+                  (should (omnidiff-dual-toggle-link-map)))
+                (should (window-live-p (omnidiff-dual--session-bridge-win sess)))
+                (should (= (length (window-list)) 3))
+                ;; 6. `v' cycles to single -> tears down bridge; `v' back -> restores 3 panes.
+                (with-current-buffer ab
+                  (should (eq (omnidiff-dual-cycle-layout) 'single)))
+                (should-not (omnidiff-dual--session-bridge-win sess))
+                (should (= (length (window-list)) 1))
+                (with-current-buffer ab
+                  (should (eq (omnidiff-dual-cycle-layout) 'dual)))
+                (should (window-live-p (omnidiff-dual--session-bridge-win sess)))
+                (should (= (length (window-list)) 3))
+                ;; 7. `q' teardown kills bridge buffer, cancels timer, cleans all overlays.
+                (let ((live-mbuf (omnidiff-dual--session-bridge-buf sess)))
+                  (with-current-buffer ab
+                    (omnidiff-dual-quit))
+                  (should-not (buffer-live-p live-mbuf))
+                  (should-not (omnidiff-dual--session-link-map-timer sess))
+                  (should-not (memq sess omnidiff-dual--sessions))))))
+        (set-frame-width (selected-frame) orig-width)))))
+
+(ert-deftest omnidiff-dual-test/link-map-tty-degrades-gracefully ()
+  "On TTY/non-SVG displays, link map stays dormant and `L' toggles safely."
+  (omnidiff-test--with-buffer-cleanup
+    (let* ((orig-width (frame-width (selected-frame)))
+           (omnidiff-dual-layout 'dual)
+           (omnidiff-dual-show-link-map t)
+           (jdiff (make-omnidiff-json-diff
+                   :before (make-omnidiff-json-side
+                            :path "tty.py"
+                            :hunks (list (omnidiff-test--make-hunk 'update 0 4 0 5)))
+                   :after (make-omnidiff-json-side
+                           :path "tty.py"
+                           :hunks (list (omnidiff-test--make-hunk 'update 0 4 0 5))))))
+      (unwind-protect
+          (progn
+            (set-frame-width (selected-frame) 140)
+            (cl-letf (((symbol-function 'omnidiff-dual--link-map-capable-p) (lambda () nil)))
+              (let ((sess (omnidiff-dual-open :before-source "x = 1\n"
+                                              :after-source "x = 2\n"
+                                              :display-path "tty.py"
+                                              :json-diff jdiff)))
+                (should (= (length (window-list)) 2))
+                (should-not (omnidiff-dual--session-bridge-win sess))
+                (should-not (omnidiff-dual--session-bridge-buf sess))
+                (should-not (omnidiff-dual-test--overlays-by-kind
+                             (omnidiff-dual-session-after-buf sess) 'link-block))
+                (with-current-buffer (omnidiff-dual-session-after-buf sess)
+                  (should-not (omnidiff-dual-toggle-link-map))
+                  (should (omnidiff-dual-toggle-link-map)))
+                (should (= (length (window-list)) 2))
+                (omnidiff-dual-close sess nil))))
+        (set-frame-width (selected-frame) orig-width)))))
+
+(ert-deftest omnidiff-dual-test/link-map-bridge-chrome-fringe-and-divider ()
+  "Bridge preserves thin mode-line/header heights, outer right fringe, and divider width."
+  ;; 1. Outer right fringe expands narrow right fringes to >=8px, respects 0/0.
+  (should (= (omnidiff-dual--link-map-outer-right-fringe 8 4) 8))
+  (should (= (omnidiff-dual--link-map-outer-right-fringe 10 4) 10))
+  (should (= (omnidiff-dual--link-map-outer-right-fringe nil nil) 8))
+  (should-not (omnidiff-dual--link-map-outer-right-fringe 0 0))
+  ;; 2. 3-pane split reserves `right-divider-width' on BEFORE and bridge equally.
+  (should (equal (omnidiff-dual--link-map-split-plan 1728 52 14 160) '(838 . 66)))
+  (should (equal (omnidiff-dual--link-map-split-plan 1000 52 0 160) '(474 . 52)))
+  (should-not (omnidiff-dual--link-map-split-plan 380 52 14 160))
+  ;; 3. Bridge preserves hairline empty mode-line and resolves face heights cleanly.
+  (omnidiff-test--with-buffer-cleanup
+    (let* ((orig-width (frame-width (selected-frame)))
+           (orig-ml (default-value 'mode-line-format))
+           (omnidiff-dual-layout 'dual)
+           (omnidiff-dual-show-link-map t)
+           (omnidiff-dual-link-map-width 8)
+           (omnidiff-dual-link-map-line-numbers 'outer)
+           (jdiff (make-omnidiff-json-diff
+                   :before (make-omnidiff-json-side
+                            :path "chrome.el"
+                            :hunks (list (omnidiff-test--make-hunk 'update 0 0 0 1)))
+                   :after (make-omnidiff-json-side
+                           :path "chrome.el"
+                           :hunks (list (omnidiff-test--make-hunk 'update 0 0 0 1)))))
+           (orig-face-attr (symbol-function 'face-attribute)))
+      (unwind-protect
+          (progn
+            (set-frame-width (selected-frame) 140)
+            (setq-default mode-line-format "")
+            (cl-letf (((symbol-function 'omnidiff-dual--link-map-capable-p) (lambda () t))
+                      ((symbol-function 'face-attribute)
+                       (lambda (face attr &optional frame inherit)
+                         (if (eq attr :height)
+                             (pcase face
+                               ('default 140)
+                               ('omnidiff-dual-header-meta 126)
+                               ('mode-line 10)
+                               ('mode-line-inactive 10)
+                               (_ (funcall orig-face-attr face attr frame inherit)))
+                           (funcall orig-face-attr face attr frame inherit)))))
+              (let* ((user-after (generate-new-buffer " *omnidiff-chrome-after*"))
+                     (_ (with-current-buffer user-after (insert "b\n")))
+                     (sess (omnidiff-dual-open :before-source "a\n"
+                                               :after-buffer user-after
+                                               :display-path "chrome.el"
+                                               :json-diff jdiff))
+                     (mbuf (omnidiff-dual--session-bridge-buf sess)))
+                (should (omnidiff-dual-link-map-window-p
+                         (omnidiff-dual--session-bridge-win sess)))
+                (should-not (omnidiff-dual-link-map-window-p
+                             (omnidiff-dual--pane-win
+                              (omnidiff-dual--session-after-pane sess))))
+                (with-current-buffer mbuf
+                  (should (equal mode-line-format ""))
+                  (should (equal (cdr (assq 'mode-line face-remapping-alist))
+                                 '((:height 10) mode-line)))
+                  (should (equal (cdr (assq 'mode-line-inactive face-remapping-alist))
+                                 '((:height 10) mode-line-inactive)))
+                  (should (equal (cdr (assq 'header-line face-remapping-alist))
+                                 '((omnidiff-dual-header-meta :height 126) header-line)))
+                  (when (facep 'header-line-inactive)
+                    (should (equal (cdr (assq 'header-line-inactive face-remapping-alist))
+                                   '((omnidiff-dual-header-meta :height 126) header-line-inactive)))))
+                (when (facep 'header-line-inactive)
+                  (with-current-buffer user-after
+                    (should (assq 'header-line-inactive face-remapping-alist))))
+                (omnidiff-dual-close sess nil)
+                (with-current-buffer user-after
+                  (should-not (assq 'header-line-inactive face-remapping-alist))))))
+        (setq-default mode-line-format orig-ml)
+        (set-frame-width (selected-frame) orig-width)))))
+
+(ert-deftest omnidiff-dual-test/link-map-default-frame-style-and-cycling ()
+  "Default `frame' link style draws 1px borders + ribbons with zero interior wash."
+  (omnidiff-test--with-buffer-cleanup
+    (let* ((orig-width (frame-width (selected-frame)))
+           (orig-style omnidiff-dual-link-map-style)
+           (omnidiff-dual-layout 'dual)
+           (omnidiff-dual-show-link-map t)
+           (omnidiff-dual-link-map-width 6)
+           (omnidiff-dual-fold-unchanged nil)
+           (jdiff (make-omnidiff-json-diff
+                   :before (make-omnidiff-json-side
+                            :path "f.py"
+                            :hunks (list (omnidiff-test--make-hunk 'update 1 4 1 5)))
+                   :after (make-omnidiff-json-side
+                           :path "f.py"
+                           :hunks (list (omnidiff-test--make-hunk 'update 1 4 1 5))))))
+      (should (eq (default-value 'omnidiff-dual-link-map-style) 'frame))
+      (unwind-protect
+          (progn
+            (setq omnidiff-dual-link-map-style 'frame)
+            (set-frame-width (selected-frame) 140)
+            (cl-letf (((symbol-function 'omnidiff-dual--link-map-capable-p) (lambda () t)))
+              (let* ((sess (omnidiff-dual-open :before-source "a = 0\nx = 1\n"
+                                               :after-source "a = 0\nx = 2\n"
+                                               :display-path "f.py"
+                                               :json-diff jdiff))
+                     (bb (omnidiff-dual-session-before-buf sess))
+                     (ab (omnidiff-dual-session-after-buf sess)))
+                ;; `frame': 1px borders present, NO full-line `link-block' wash.
+                (should (> (length (omnidiff-dual-test--overlays-by-kind bb 'link-edge)) 0))
+                (should (> (length (omnidiff-dual-test--overlays-by-kind ab 'link-edge)) 0))
+                (should-not (omnidiff-dual-test--overlays-by-kind bb 'link-block))
+                (should-not (omnidiff-dual-test--overlays-by-kind ab 'link-block))
+                ;; Cycle to `band': both `link-block' wash and `link-edge' borders appear.
+                (with-current-buffer ab
+                  (should (eq (omnidiff-dual-cycle-link-map-style) 'band)))
+                (should (> (length (omnidiff-dual-test--overlays-by-kind ab 'link-block)) 0))
+                (should (> (length (omnidiff-dual-test--overlays-by-kind ab 'link-edge)) 0))
+                ;; Cycle to `ribbon-only': neither `link-block' nor `link-edge' in code panes.
+                (with-current-buffer ab
+                  (should (eq (omnidiff-dual-cycle-link-map-style) 'ribbon-only)))
+                (should-not (omnidiff-dual-test--overlays-by-kind ab 'link-block))
+                (should-not (omnidiff-dual-test--overlays-by-kind ab 'link-edge))
+                ;; Cycle back to `frame'.
+                (with-current-buffer ab
+                  (should (eq (omnidiff-dual-cycle-link-map-style) 'frame)))
+                (should-not (omnidiff-dual-test--overlays-by-kind ab 'link-block))
+                (should (> (length (omnidiff-dual-test--overlays-by-kind ab 'link-edge)) 0))
+                (omnidiff-dual-close sess nil))))
+        (setq omnidiff-dual-link-map-style orig-style)
+        (set-frame-width (selected-frame) orig-width)))))
+
+(ert-deftest omnidiff-dual-test/multiline-update-refinement-and-whole-updates-optout ()
+  "Dual refines coarse multi-line `update' hunks into semantic stops unless `:whole-updates'."
+  (omnidiff-test--with-buffer-cleanup
+    (let* ((before-src (concat "fn test() {\n"
+                               "    let cfg = r#\"\n"
+                               "[approval]\n"
+                               "change_mode = \"by_env\"\n"
+                               "auto_approve_envs = [\"DEV\"]\n"
+                               "[[targets]]\n"
+                               "code = \"reg-east\"\n"
+                               "[targets.approval]\n"
+                               "change_mode = \"bypass\"\n"
+                               "\"#;\n"
+                               "}\n"))
+           (after-src  (concat "fn test() {\n"
+                               "    let cfg = r#\"\n"
+                               "[approval]\n"
+                               "change_mode = \"by_env\"\n"
+                               "export_mode = \"by_env\"\n"
+                               "auto_approve_envs = [\"DEV\"]\n"
+                               "[[targets]]\n"
+                               "code = \"reg-east\"\n"
+                               "[targets.approval]\n"
+                               "change_mode = \"bypass\"\n"
+                               "export_mode = \"bypass\"\n"
+                               "\"#;\n"
+                               "}\n"))
+           (raw-jdiff (make-omnidiff-json-diff
+                       :before (make-omnidiff-json-side
+                                :path "cfg.rs" :language "Rust"
+                                :hunks (list (omnidiff-test--make-hunk 'update 4 0 8 6 nil 0)))
+                       :after (make-omnidiff-json-side
+                               :path "cfg.rs" :language "Rust"
+                               :hunks (list (omnidiff-test--make-hunk 'update 4 0 10 6 nil 0)))))
+           (sess (omnidiff-dual-open :before-source before-src
+                                     :after-source after-src
+                                     :display-path "cfg.rs"
+                                     :json-diff raw-jdiff))
+           (bb (omnidiff-dual-session-before-buf sess))
+           (ab (omnidiff-dual-session-after-buf sess))
+           (stops (omnidiff-dual--session-stops sess))
+           (blocks (omnidiff-dual--session-link-blocks sess)))
+      ;; Refined into 2 pure green `insert' stops & link-blocks; BEFORE stays clean.
+      (should (= (length stops) 2))
+      (should (cl-every (lambda (st) (eq (omnidiff-change-stop-operation st) 'insert)) stops))
+      (should (= (length blocks) 2))
+      (should (cl-every (lambda (b) (eq (omnidiff-dual--link-block-op b) 'insert)) blocks))
+      (should-not (omnidiff-test--token-overlays bb))
+      (let ((a-toks (omnidiff-test--token-overlays ab)))
+        (should (= (length a-toks) 2))
+        (should (cl-every (lambda (ov) (eq (overlay-get ov 'face) 'omnidiff-token-insert))
+                          a-toks)))
+      (omnidiff-dual-close sess nil)
+      ;; With `:whole-updates t', coarse multi-line `update' hunk stays unrefined.
+      (let* ((wsess (omnidiff-dual-open :before-source before-src
+                                        :after-source after-src
+                                        :display-path "cfg.rs"
+                                        :json-diff raw-jdiff
+                                        :whole-updates t)))
+        (should (= (length (omnidiff-dual--session-stops wsess)) 1))
+        (should (eq (omnidiff-change-stop-operation
+                     (car (omnidiff-dual--session-stops wsess)))
+                    'update))
+        (should (> (length (omnidiff-test--token-overlays
+                            (omnidiff-dual-session-before-buf wsess)))
+                   1))
+        (omnidiff-dual-close wsess nil)))))
+
 (provide 'omnidiff-dual-test)
 ;;; omnidiff-dual-test.el ends here

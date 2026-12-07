@@ -825,5 +825,163 @@
       (should-not (string-search "Process omnidiff-json-stderr finished" err-msg))
       (should-not (string-search "Process omnidiff-json-stderr" err-msg)))))
 
+(ert-deftest omnidiff-engine-test/refine-multiline-updates-raw-string-inserts ()
+  "Coarse multi-line raw-string `update' hunks refine to exact inserts and suffix matches."
+  (let* ((before-lines
+          (vector "fn test() {"
+                  "    let cfg = r#\""
+                  "[approval]"
+                  "change_mode = \"by_env\""
+                  "auto_approve_envs = [\"DEV\", \"TEST\"]"
+                  ""
+                  "[[targets]]"
+                  "code = \"reg-east\""
+                  "name = \"华东\""
+                  ""
+                  "[targets.approval]"
+                  "change_mode = \"bypass\""
+                  "\"#;"
+                  "}"))
+         (after-lines
+          (vector "fn test() {"
+                  "    let cfg = r#\""
+                  "[approval]"
+                  "change_mode = \"by_env\""
+                  "export_mode = \"by_env\""
+                  "auto_approve_envs = [\"DEV\", \"TEST\"]"
+                  ""
+                  "[[targets]]"
+                  "code = \"reg-east\""
+                  "name = \"华东\""
+                  ""
+                  "[targets.approval]"
+                  "change_mode = \"bypass\""
+                  "export_mode = \"bypass\""
+                  "\"#;"
+                  "}"))
+         ;; Mirrors upstream `omnidiff' common-prefix/suffix trimming on Rust r#"...":
+         ;; ends at byte 6 ("change" vs "export") because `_mode = "bypass"' matches.
+         (raw (make-omnidiff-json-diff
+               :before (make-omnidiff-json-side
+                        :path "a.rs" :language "Rust"
+                        :hunks (list (omnidiff-test--make-hunk 'update 4 0 11 6 nil 0)))
+               :after (make-omnidiff-json-side
+                       :path "b.rs" :language "Rust"
+                       :hunks (list (omnidiff-test--make-hunk 'update 4 0 13 6 nil 0)))))
+         (ref (omnidiff-engine-refine-multiline-updates raw before-lines after-lines))
+         (b-hunks (omnidiff-json-side-hunks (omnidiff-json-diff-before ref)))
+         (a-hunks (omnidiff-json-side-hunks (omnidiff-json-diff-after ref))))
+    ;; Original diff is never mutated in place.
+    (should (= (length (omnidiff-json-side-hunks (omnidiff-json-diff-before raw))) 1))
+    ;; All unchanged interior lines and `change_mode = "bypass"' stay unpainted.
+    (should (null b-hunks))
+    (should (= (length a-hunks) 2))
+    (let ((h1 (nth 0 a-hunks))
+          (h2 (nth 1 a-hunks)))
+      (should (eq (omnidiff-json-hunk-operation h1) 'insert))
+      (should (equal (omnidiff-json-hunk-range h1)
+                     (make-omnidiff-json-range :start-row 4 :start-col 0
+                                               :end-row 4 :end-col 22)))
+      (should (eql (omnidiff-json-hunk-reference-line h1) 0))
+      (should (eq (omnidiff-json-hunk-operation h2) 'insert))
+      (should (equal (omnidiff-json-hunk-range h2)
+                     (make-omnidiff-json-range :start-row 13 :start-col 0
+                                               :end-row 13 :end-col 22)))
+      (should (eql (omnidiff-json-hunk-reference-line h2) 0)))))
+
+(ert-deftest omnidiff-engine-test/refine-multiline-updates-tokens-cjk-and-boundaries ()
+  "Multi-line update refinement handles CJK tokens, mixed gaps, and delimiters."
+  ;; 1. Inline CJK + ASCII token edits + mixed gap (inserted line beside edited line).
+  (let* ((b (vector "let s = r#\""
+                    "name = \"华东\""
+                    "keep_mid"
+                    "region = \"cn-east\""
+                    "\"#;"))
+         (a (vector "let s = r#\""
+                    "name = \"华南\""
+                    "keep_mid"
+                    "env = \"prod\""
+                    "region = \"cn-west\""
+                    "\"#;"))
+         (raw (make-omnidiff-json-diff
+               :before (make-omnidiff-json-side
+                        :path "a.rs"
+                        :hunks (list (omnidiff-test--make-hunk 'update 1 0 3 18 nil 0)))
+               :after (make-omnidiff-json-side
+                       :path "b.rs"
+                       :hunks (list (omnidiff-test--make-hunk 'update 1 0 4 18 nil 0)))))
+         (ref (omnidiff-engine-refine-multiline-updates raw b a))
+         (bh (omnidiff-json-side-hunks (omnidiff-json-diff-before ref)))
+         (ah (omnidiff-json-side-hunks (omnidiff-json-diff-after ref))))
+    ;; BEFORE: "华东" (bytes 8..14 on row 1) and "east" (bytes 13..17 on row 3).
+    (should (= (length bh) 2))
+    (should (eq (omnidiff-json-hunk-operation (nth 0 bh)) 'update))
+    (should (equal (omnidiff-json-hunk-range (nth 0 bh))
+                   (make-omnidiff-json-range :start-row 1 :start-col 8
+                                             :end-row 1 :end-col 14)))
+    (should (eq (omnidiff-json-hunk-operation (nth 1 bh)) 'update))
+    (should (equal (omnidiff-json-hunk-range (nth 1 bh))
+                   (make-omnidiff-json-range :start-row 3 :start-col 13
+                                             :end-row 3 :end-col 17)))
+    ;; AFTER: "华南" (update), `env = "prod"' (insert), "west" (update).
+    (should (= (length ah) 3))
+    (should (eq (omnidiff-json-hunk-operation (nth 0 ah)) 'update))
+    (should (equal (omnidiff-json-hunk-range (nth 0 ah))
+                   (make-omnidiff-json-range :start-row 1 :start-col 8
+                                             :end-row 1 :end-col 14)))
+    (should (eq (omnidiff-json-hunk-operation (nth 1 ah)) 'insert))
+    (should (equal (omnidiff-json-hunk-range (nth 1 ah))
+                   (make-omnidiff-json-range :start-row 3 :start-col 0
+                                             :end-row 3 :end-col 12)))
+    (should (eq (omnidiff-json-hunk-operation (nth 2 ah)) 'update))
+    (should (equal (omnidiff-json-hunk-range (nth 2 ah))
+                   (make-omnidiff-json-range :start-row 4 :start-col 13
+                                             :end-row 4 :end-col 17))))
+  ;; 2. Closing delimiter on last line (`bbb"#;' -> `ADDED\nbbb\nccc"#;') stays untouched.
+  (let* ((b (vector "let s = r#\"" "aaa" "bbb\"#;"))
+         (a (vector "let s = r#\"" "aaa" "ADDED" "bbb" "ccc\"#;"))
+         (raw (make-omnidiff-json-diff
+               :before (make-omnidiff-json-side
+                        :path "a.rs"
+                        :hunks (list (omnidiff-test--make-hunk 'update 2 0 2 3)))
+               :after (make-omnidiff-json-side
+                       :path "b.rs"
+                       :hunks (list (omnidiff-test--make-hunk 'update 2 0 4 3)))))
+         (ref (omnidiff-engine-refine-multiline-updates raw b a)))
+    (should (null (omnidiff-json-side-hunks (omnidiff-json-diff-before ref))))
+    (should (= (length (omnidiff-json-side-hunks (omnidiff-json-diff-after ref))) 2))
+    (should (equal (omnidiff-json-hunk-range
+                    (nth 1 (omnidiff-json-side-hunks (omnidiff-json-diff-after ref))))
+                   (make-omnidiff-json-range :start-row 4 :start-col 0
+                                             :end-row 4 :end-col 3))))
+  ;; 3. Symmetric partial-line updates on both boundary lines stay `update' (not delete/insert).
+  (let* ((b (vector "alpha = 1" "mid1" "mid2" "omega = 2"))
+         (a (vector "alpha = 9" "mid1" "mid2" "omega = 8"))
+         (raw (make-omnidiff-json-diff
+               :before (make-omnidiff-json-side
+                        :path "a.rs"
+                        :hunks (list (omnidiff-test--make-hunk 'update 0 8 3 9)))
+               :after (make-omnidiff-json-side
+                       :path "b.rs"
+                       :hunks (list (omnidiff-test--make-hunk 'update 0 8 3 9)))))
+         (ref (omnidiff-engine-refine-multiline-updates raw b a)))
+    (should (equal (mapcar #'omnidiff-json-hunk-operation
+                           (omnidiff-json-side-hunks (omnidiff-json-diff-before ref)))
+                   '(update update)))
+    (should (equal (mapcar #'omnidiff-json-hunk-operation
+                           (omnidiff-json-side-hunks (omnidiff-json-diff-after ref)))
+                   '(update update))))
+  ;; 4. Completely rewritten multi-line block with zero overlap stays unchanged.
+  (let* ((b (vector "aaa" "bbb"))
+         (a (vector "xxx" "yyy"))
+         (raw (make-omnidiff-json-diff
+               :before (make-omnidiff-json-side
+                        :path "a.rs"
+                        :hunks (list (omnidiff-test--make-hunk 'update 0 0 1 3)))
+               :after (make-omnidiff-json-side
+                       :path "b.rs"
+                       :hunks (list (omnidiff-test--make-hunk 'update 0 0 1 3))))))
+    (should (eq (omnidiff-engine-refine-multiline-updates raw b a) raw))))
+
 (provide 'omnidiff-engine-test)
 ;;; omnidiff-engine-test.el ends here

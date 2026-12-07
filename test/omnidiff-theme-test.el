@@ -628,5 +628,57 @@
           (should-not (eq c4 c5))
           (should (= resolve-calls 1)))))))
 
+(ert-deftest omnidiff-theme-test/link-map-faces-and-semantic-colors ()
+  "Link-map block faces extend and derive soft washes and borders from palette."
+  (omnidiff-theme-test--with-clean-state
+    (cl-letf (((symbol-function 'omnidiff-theme--active-modus-theme) (lambda () nil)))
+      (let ((custom-enabled-themes nil))
+        (set-frame-parameter nil 'background-mode 'light)
+        (setq omnidiff-color-scheme 'omni-semantic
+              omnidiff-custom-palette nil)
+        (omnidiff-apply-theme nil t)
+        (should (eq (omnidiff-theme-link-face 'insert) 'omnidiff-dual-link-insert))
+        (should (eq (omnidiff-theme-link-face 'delete) 'omnidiff-dual-link-delete))
+        (should (eq (omnidiff-theme-link-face 'update) 'omnidiff-dual-link-update))
+        (should (eq (omnidiff-theme-link-face 'move) 'omnidiff-dual-link-move))
+        (should (eq (omnidiff-theme-link-face 'unknown) 'omnidiff-dual-link-update))
+        (let ((colors (omnidiff-theme-semantic-colors)))
+          (dolist (k '(:link-insert-bg :link-delete-bg :link-update-bg :link-move-bg
+                       :link-insert-border :link-delete-border
+                       :link-update-border :link-move-border))
+            (should (omnidiff-theme--parse-hex (plist-get colors k))))
+          ;; Soft link washes stay distinct from both editor bg and stronger token bg.
+          (should-not (equal (plist-get colors :link-insert-bg)
+                             (plist-get colors :bg-main)))
+          (should-not (equal (plist-get colors :link-insert-bg)
+                             (plist-get colors :insert-bg)))
+          (dolist (f '(omnidiff-dual-link-insert
+                       omnidiff-dual-link-delete
+                       omnidiff-dual-link-update
+                       omnidiff-dual-link-move))
+            (should (facep f))
+            (let* ((spec (get f 'face-defface-spec))
+                   (light-attrs (omnidiff-theme-test--clause-attrs
+                                 spec omnidiff-theme-test--light-display)))
+              (should (eq (plist-get light-attrs :extend) t))
+              (should (omnidiff-theme--parse-hex (plist-get light-attrs :background))))))
+        ;; Custom token overrides propagate automatically to derived link washes.
+        (let ((base-upd (plist-get (omnidiff-theme-semantic-colors) :link-update-bg))
+              (omnidiff-custom-palette '((update-bg . "#3366cc"))))
+          (should (omnidiff-apply-theme))
+          (should-not (equal (plist-get (omnidiff-theme-semantic-colors) :link-update-bg)
+                             base-upd)))
+        ;; Dark mode keeps link washes much subtler than token highlights.
+        (set-frame-parameter nil 'background-mode 'dark)
+        (setq omnidiff-custom-palette nil)
+        (omnidiff-apply-theme nil t)
+        (let* ((dcolors (omnidiff-theme-semantic-colors))
+               (bg (plist-get dcolors :bg-main))
+               (tok-u (plist-get dcolors :update-bg))
+               (lnk-u (plist-get dcolors :link-update-bg)))
+          (should (< (omnidiff-theme--color-distance lnk-u bg)
+                     (omnidiff-theme--color-distance tok-u bg)))
+          (should (> (omnidiff-theme--color-distance lnk-u bg) 0)))))))
+
 (provide 'omnidiff-theme-test)
 ;;; omnidiff-theme-test.el ends here

@@ -12,6 +12,7 @@ Compare real source buffers side by side with native Emacs `major-mode` / Tree-s
 - **Token-only semantic overlays**: unchanged code keeps pure native syntax highlighting while only changed tokens (`insert`, `delete`, `update`, `move`) receive subtle theme-adapted tints.
 - **Change stepping & counterpart linking**: step in merged reading order across both panes (`n`/`p`) with an active focus box and vivid opposite-pane cross-highlighting (`H`); press `RET` or `TAB` to jump to an exact `move_target` or paired counterpart (press again to bounce back), and `o` to switch panes or flip sides in `single` layout.
 - **Header-line minimap & accessible fringe bars**: clickable cached SVG (GUI) / Unicode block (TTY) change-distribution minimap (`M`) showing your cursor position, unified active/inactive pane headers with smart path truncation, and distinct left-fringe patterns per operation (`insert`/`delete`/`update`/`move`) in graphical frames (`omnidiff-dual-show-fringe`).
+- **Live SVG Bezier link map (`L`)**: connects aligned BEFORE and AFTER change blocks (and semantic `move` blocks) across the center seam with clickable cubic Bezier ribbons, crisp 1px outer range borders (with clean interior syntax highlighting by default), opposite-side insertion/deletion hairlines, and symmetric outer-edge line numbers & fringes in GUI frames (`omnidiff-dual-show-link-map`).
 - **Context folding with scope breadcrumbs (`z`)**: collapse unchanged line runs into clickable inline fold banners displaying `@ <enclosing declaration>` breadcrumbs; folds expand automatically on click, `RET`/`TAB`, change jumps, or `isearch`.
 - **Live worktree editing (`e`) & change-stop revert (`r`/`u`)**: unlock editable AFTER files or live buffers into `omnidiff-dual-edit-mode` (without shadowing normal editing keys) and recompute semantic overlays asynchronously on save (`on-save`, default) or after typing pauses (`idle`), or atomically revert individual semantic change stops (`r`) and undo (`u`).
 - **Flexible layouts & synced review workflow**: cycle `auto` / `dual` / `single` pane layouts (`v`), step across files (`]`/`[` or `N`/`P`), mark files reviewed (`R`, synced with Overview), jump back to Overview (`O`), or open sessions in a new `tab-bar` tab (`omnidiff-dual-window-setup`).
@@ -162,6 +163,7 @@ Calling `(omnidiff-magit-setup)` idempotently appends three suffixes to the `mag
 | `S` | `omnidiff-dual-toggle-syntax` | Toggle native `font-lock-mode` syntax highlighting on both panes |
 | `H` | `omnidiff-dual-toggle-counterpart-highlight` | Toggle counterpart cross-highlight in the opposite pane |
 | `M` | `omnidiff-dual-toggle-minimap` | Toggle header-line SVG/TTY change minimap |
+| `L` | `omnidiff-dual-toggle-link-map` | Toggle center SVG Bezier link map between dual panes (GUI) |
 | `e` | `omnidiff-dual-toggle-edit` | Unlock editable AFTER buffer into live edit mode (`omnidiff-dual-edit-mode`) |
 | `r` | `omnidiff-dual-revert-change` | Revert the semantic change stop at point into editable AFTER buffer (atomic undo, refuses `move` stops) |
 | `u` | `omnidiff-dual-undo` | Undo the last revert/edit in editable AFTER buffer and refresh overlays |
@@ -258,6 +260,11 @@ All options belong to `M-x customize-group RET omnidiff RET`.
 | `omnidiff-dual-window-setup` | `'current-frame` | Window arrangement: `'current-frame` (restores winconf on quit), `'new-tab` (`tab-bar`), or `(fn before-buf after-buf session)` |
 | `omnidiff-dual-show-minimap` | `t` | Show header-line SVG/TTY change-distribution minimap |
 | `omnidiff-dual-show-fringe` | `t` | Show slim left-fringe change bars on changed lines in GUI frames |
+| `omnidiff-dual-show-link-map` | `t` | Show live SVG Bezier link map connecting dual panes in GUI frames |
+| `omnidiff-dual-link-map-width` | `52` | Target pixel width of the center link-map bridge window |
+| `omnidiff-dual-link-map-style` | `'frame` | Code-pane styling with link map: `'frame` (crisp 1px borders + clean interior), `'band` (subtle wash + 1px borders), or `'ribbon-only` |
+| `omnidiff-dual-link-map-line-numbers` | `'outer` | Line-number & fringe placement when link map is active: `'outer` (seamless center), `'inner`, or `'none` |
+| `omnidiff-dual-link-map-show-moves` | `t` | Draw translucent Bezier ribbons for semantic `move` blocks in the link map |
 | `omnidiff-dual-fold-unchanged` | `nil` | Initial unchanged-run folding: `nil` (unfolded), `'auto` (above `omnidiff-dual-auto-fold-lines`), or `t` (always) |
 | `omnidiff-dual-context-lines` | `5` | Unchanged context lines kept visible around each change when folded |
 | `omnidiff-dual-auto-fold-lines` | `600` | Line count threshold for `'auto` unchanged-run folding |

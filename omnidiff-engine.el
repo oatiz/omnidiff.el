@@ -454,6 +454,28 @@ Files exceeding this threshold fall back to prefix/suffix anchors." :type 'natnu
              (and (eq src-op 'insert) (eq dst-op 'delete)) (and (eq src-op 'move) (eq dst-op 'move))) 0)
         ((eq dst-op 'move) 3) ((or (eq src-op 'update) (eq dst-op 'update)) 1) (t 2)))
 
+(defun oe--inline-updates (side row)
+  "Return disjoint single-line updates on ROW, or nil if ambiguous."
+  (pcase-let* ((`(,hs . ,pm) (oe--side-idx side)) (end 0) (result nil))
+    (catch 'ambiguous
+      (oe--scan i hs pm row row (oe--r (oe--h (aref hs i) range) start-row)
+        (let* ((h (aref hs i)) (r (oe--h h range)))
+          (when (and (eq (oe--h h operation) 'update) (>= (oe--eff-last r) row))
+            (unless (and (= row (oe--r r start-row) (oe--r r end-row)) (<= end (oe--r r start-col)))
+              (throw 'ambiguous nil))
+            (setq end (oe--r r end-col))
+            (push h result))))
+      (nreverse result))))
+
+(defun oe--ordered-update (src dst hunk row mapped)
+  "Pair equal-count inline updates by order rather than nearest column.
+An earlier identifier may have shrunk enough that the closest byte
+column points at the wrong token.  Explicit moves are never reordered."
+  (when-let* ((from (oe--inline-updates src row)) (_ (cdr from))
+              (to (oe--inline-updates dst mapped)) (_ (= (length from) (length to)))
+              (index (cl-position hunk from :test #'eq)))
+    (nth index to)))
+
 (defun omnidiff-engine-counterpart-at (json-diff alignment side row byte-col)
   "Return `(OTHER-SIDE . COUNTERPART-RANGE)' for (ROW, BYTE-COL) on SIDE."
   (let* ((col (or byte-col 0)) (bp (eq side 'before)) (other (if bp 'after 'before))
@@ -477,6 +499,8 @@ Files exceeding this threshold fall back to prefix/suffix anchors." :type 'natnu
                                   (rd (cond ((< mr d0) (- d0 mr)) ((> mr d1) (- mr d1)) (t 0))) (cd (abs (- (oe--r dr start-col) col))))
                              (when (and (< p 3) (or (< p bp0) (and (= p bp0) (< rd brd)) (and (= p bp0) (= rd brd) (< cd bcd))))
                                (setq best dh bp0 p brd rd bcd cd))))))))
+                 (when (and best (eq sop 'update) (eq (oe--h best operation) 'update) (= row s0 s1))
+                   (setq best (or (oe--ordered-update src dst hk row mr) best)))
                  (if best (oe--h best range) (oe--mk-r mr 0 mr 0))))
            (t (let ((mr (omnidiff-engine-map-row alignment side row))) (oe--mk-r mr 0 (1+ mr) 0)))))))
 

@@ -12,7 +12,7 @@
 ;;; Commentary:
 
 ;; Unit and regression tests for `omnidiff-theme': color math and Rec. 709
-;; luminance, face definitions, scheme cycling, palette resolution across
+;; luminance, face definitions, scheme customization, palette resolution across
 ;; Modus and generic themes, `face-defface-spec' override preservation,
 ;; memoization, daemon/low-color frame deferral, and semantic color caching.
 
@@ -21,33 +21,21 @@
 (require 'ert)
 (require 'cl-lib)
 (require 'omnidiff-theme)
-(require 'omnidiff-test-helper)
 
 ;;; Test constants & isolation helpers
 
-(defconst omnidiff-theme-test--token-faces
-  '(omnidiff-token-insert
-    omnidiff-token-delete
-    omnidiff-token-update
-    omnidiff-token-move
-    omnidiff-token-cross-highlight
-    omnidiff-token-active)
-  "Managed semantic token highlight faces.")
-
-(defconst omnidiff-theme-test--token-bg-keys
-  '((omnidiff-token-insert . :insert-bg)
-    (omnidiff-token-delete . :delete-bg)
-    (omnidiff-token-update . :update-bg)
-    (omnidiff-token-move . :move-bg)
-    (omnidiff-token-cross-highlight . :cross-bg)
-    (omnidiff-token-active . :active-bg))
-  "Mapping from semantic token faces to `omnidiff-theme-semantic-colors' keys.")
+(defconst omnidiff-theme-test--token-marks
+  '((insert omnidiff-dual-token-insert :gutter-insert line)
+    (delete omnidiff-dual-token-delete :gutter-delete line)
+    (update omnidiff-dual-token-update :gutter-update dots)
+    (move omnidiff-dual-token-move :gutter-move dashes))
+  "Operation, shared token face, palette key and underline style.")
 
 (defconst omnidiff-theme-test--semantic-keys
-  '(:insert-bg :delete-bg :update-bg :move-bg :cross-bg :active-bg
+  '(:insert-bg :delete-bg :update-bg :move-bg
     :overlay-fg :bg-main :bg-chrome :bg-card :border :fg-main :fg-dim
     :accent :gutter-insert :gutter-delete :gutter-update :gutter-move)
-  "All keys exported by `omnidiff-theme-semantic-colors'.")
+  "Shared palette keys, excluding the derived SVG bridge colors.")
 
 (defconst omnidiff-theme-test--dark-display
   '((class color) (min-colors 88) (background dark))
@@ -134,19 +122,18 @@
                  (omnidiff-theme--resolve-palette
                   (omnidiff-theme--generic-base 'dark) 'omni-semantic)))
          (badge-attrs (cdr (assq 'omnidiff-header-badge attrs)))
-         (cross-attrs (cdr (assq 'omnidiff-token-cross-highlight attrs))))
+         (cross-attrs (cdr (assq 'omnidiff-dual-token-counterpart attrs))))
     (should (plist-get badge-attrs :underline))
-    (should (plist-get cross-attrs :underline))
+    (should (plist-get cross-attrs :box))
     (should-not (plist-get cross-attrs :foreground))))
 
 (ert-deftest omnidiff-theme-test/standalone-diff-faces-defined ()
   "Standalone `emacs -Q' load defines inherited `diff-mode' fallback faces."
-  (dolist (face '(diff-added diff-removed diff-changed
-                  diff-refine-added diff-refine-removed diff-refine-changed))
+  (dolist (face '(diff-added diff-removed diff-changed))
     (should (facep face))))
 
 (ert-deftest omnidiff-theme-test/exported-apis-and-no-dead-faces ()
-  "Wave 1 exported theme helpers work and deleted legacy faces stay absent."
+  "Operation helpers work without the removed style APIs and faces."
   (should (natnump (omnidiff-theme-revision)))
   (should (= (omnidiff-theme-op-priority 'update) 3))
   (should (= (omnidiff-theme-op-priority 'insert) 2))
@@ -154,37 +141,29 @@
   (should (= (omnidiff-theme-op-priority 'move) 1))
   (should (= (omnidiff-theme-op-priority 'unknown) 0))
   (should (= (omnidiff-theme-op-priority nil) 0))
-  (should (eq (omnidiff-theme-token-face 'insert) 'omnidiff-token-insert))
-  (should (eq (omnidiff-theme-token-face 'delete) 'omnidiff-token-delete))
-  (should (eq (omnidiff-theme-token-face 'update) 'omnidiff-token-update))
-  (should (eq (omnidiff-theme-token-face 'move) 'omnidiff-token-move))
-  (should (eq (omnidiff-theme-token-face 'unknown) 'omnidiff-token-update))
-  ;; Legacy dead faces must remain removed.
-  (should-not (facep 'omnidiff-scope))
-  (should-not (facep 'omnidiff-moved-header))
-  (should-not (facep 'omnidiff-dual-header-file-inactive)))
+  (cl-loop for (op face) in omnidiff-theme-test--token-marks do
+           (should (eq (omnidiff-theme-dual-token-face op) face)))
+  (should (eq (omnidiff-theme-dual-token-face 'unknown) 'omnidiff-dual-token-update))
+  (dolist (fn '(omnidiff-theme-token-face omnidiff-theme-link-face omnidiff-theme-cycle-color-scheme))
+    (should-not (fboundp fn)))
+  (dolist (face '(omnidiff-scope omnidiff-moved-header omnidiff-dual-header-file-inactive
+                  omnidiff-added omnidiff-added-refine omnidiff-token-insert omnidiff-dual-link-insert))
+    (should-not (facep face))))
 
-(ert-deftest omnidiff-theme-test/cycle-color-scheme ()
-  "Cycling color scheme rotates exhaustively across all three palettes."
+(ert-deftest omnidiff-theme-test/customize-color-scheme ()
+  "Setting the user option applies each scheme and can restore the original."
   (omnidiff-theme-test--with-clean-state
-    (setq omnidiff-color-scheme 'omni-semantic)
-    (omnidiff-apply-theme nil t)
-    ;; Interactive wrapper command cycles through all three presets.
-    (omnidiff-cycle-color-scheme)
-    (should (eq omnidiff-color-scheme 'calm-modus))
-    (omnidiff-cycle-color-scheme)
-    (should (eq omnidiff-color-scheme 'neutral-paper))
-    (omnidiff-cycle-color-scheme)
-    (should (eq omnidiff-color-scheme 'omni-semantic))
-    ;; Theme-layer API returns the newly selected scheme and bumps revision.
-    (let ((rev (omnidiff-theme-revision)))
-      (should (eq (omnidiff-theme-cycle-color-scheme) 'calm-modus))
-      (should (> (omnidiff-theme-revision) rev)))
-    (should (eq (omnidiff-theme-cycle-color-scheme) 'neutral-paper))
-    (should (eq (omnidiff-theme-cycle-color-scheme) 'omni-semantic))
-    ;; Unknown scheme resets cleanly to `omni-semantic'.
-    (setq omnidiff-color-scheme 'nonexistent-scheme)
-    (should (eq (omnidiff-theme-cycle-color-scheme) 'omni-semantic))))
+    (setq omnidiff-custom-palette nil)
+    (setopt omnidiff-color-scheme 'omni-semantic)
+    (let ((initial (omnidiff-theme-semantic-colors)))
+      (dolist (scheme '(calm-modus neutral-paper omni-semantic))
+        (let ((rev (omnidiff-theme-revision))
+              (spec (get 'omnidiff-dual-token-move 'face-defface-spec)))
+          (setopt omnidiff-color-scheme scheme)
+          (should (eq omnidiff-color-scheme scheme))
+          (should (> (omnidiff-theme-revision) rev))
+          (should-not (equal spec (get 'omnidiff-dual-token-move 'face-defface-spec)))))
+      (should (equal (omnidiff-theme-semantic-colors) initial)))))
 
 ;;; Palette resolution across schemes & themes
 
@@ -199,22 +178,18 @@
            :accent "#0031a9" :blue-cooler "#0000b0"
            :accent-green "#005000" :accent-red "#8f1313" :accent-yellow "#553d00"
            :nuances
-           (list :bg-added-faint "#e0f6e0" :bg-added-refine "#bae0ba"
-                 :fg-added "#005000" :bg-removed-faint "#ffe8e8"
-                 :bg-removed-refine "#f5c2c2" :fg-removed "#8f1313"
+           (list :bg-added-faint "#e0f6e0" :fg-added "#005000"
+                 :bg-removed-faint "#ffe8e8" :fg-removed "#8f1313"
                  :bg-changed-faint "#fff3d0" :bg-changed-refine "#ebd080"
                  :fg-changed "#553d00" :green-faint "#2a5045"
                  :red-faint "#7f0000" :yellow-faint "#624416"
                  :indigo "#4a3ab0" :bg-green-nuanced "#ecf7ed"
                  :bg-sage "#c1e7c1" :bg-ochre "#f0d890"
-                 :fg-ochre "#624416" :bg-lavender "#ece8ff"
-                 :raw-moved "#ece8ff")))
+                 :bg-lavender "#ece8ff" :raw-moved "#ece8ff")))
          (p-calm (omnidiff-theme--resolve-palette light-base 'calm-modus))
          (p-paper (omnidiff-theme--resolve-palette light-base 'neutral-paper)))
-    (should-not (equal (plist-get p-calm :add-fg) (plist-get p-paper :add-fg)))
-    (should-not (equal (plist-get p-calm :add-bg) (plist-get p-paper :add-bg)))
-    (should (eq (plist-get p-paper :ref-weight) 'normal))
-    (should (eq (plist-get p-calm :ref-weight) 'semi-bold))))
+    (dolist (key '(:add-gut-fg :add-bg :gutter-move :link-insert-bg))
+      (should-not (equal (plist-get p-calm key) (plist-get p-paper key))))))
 
 (ert-deftest omnidiff-theme-test/unknown-scheme-falls-back-to-omni-semantic ()
   "Unknown `omnidiff-color-scheme' values fall back gracefully to `omni-semantic'."
@@ -233,7 +208,7 @@
         (should (equal (omnidiff-theme-semantic-colors) omni-colors))))))
 
 (ert-deftest omnidiff-theme-test/calm-modus-distinct-from-omni-semantic ()
-  "`calm-modus' token backgrounds are visibly distinct from `omni-semantic'."
+  "`calm-modus' bridge tints are visibly distinct from `omni-semantic'."
   (dolist (mode '(dark light))
     (let* ((base (omnidiff-theme--generic-base mode))
            (omni (omnidiff-theme--resolve-palette base 'omni-semantic))
@@ -339,33 +314,97 @@
                            (plist-get light-colors :bg-main)))
         (should-not (equal (plist-get dark-colors :insert-bg)
                            (plist-get light-colors :insert-bg)))
-        (dolist (f omnidiff-theme-test--token-faces)
-          (let* ((spec (get f 'face-defface-spec))
-                 (dark-attrs (omnidiff-theme-test--clause-attrs
-                              spec omnidiff-theme-test--dark-display))
-                 (light-attrs (omnidiff-theme-test--clause-attrs
-                               spec omnidiff-theme-test--light-display))
-                 (fb-attrs (omnidiff-theme-test--clause-attrs spec t))
-                 (bg-key (cdr (assq f omnidiff-theme-test--token-bg-keys))))
-            (should (= (length spec) 3))
-            (should dark-attrs)
-            (should light-attrs)
-            (should fb-attrs)
-            (should (equal (plist-get dark-attrs :background)
-                           (plist-get dark-colors bg-key)))
-            (should (equal (plist-get light-attrs :background)
-                           (plist-get light-colors bg-key)))
-            (should-not (equal (plist-get dark-attrs :background)
-                               (plist-get light-attrs :background)))
-            ;; 8-color/mono `(t ...)' fallback must avoid hex colors.
-            (should-not (omnidiff-theme--parse-hex (plist-get fb-attrs :background)))
-            (should-not (omnidiff-theme--parse-hex (plist-get fb-attrs :foreground)))
-            ;; Token faces never extend and carry no foreground under `preserve-syntax'.
-            (should-not (eq (face-attribute f :extend nil) t))
-            (dolist (clause spec)
-              (let ((attrs (cdr clause)))
-                (should-not (eq (plist-get attrs :extend) t))
-                (should-not (plist-get attrs :foreground))))))))))
+        (cl-loop for (_op face key) in omnidiff-theme-test--token-marks
+                 for spec = (get face 'face-defface-spec) do
+                 (should (= (length spec) 3))
+                 (should (omnidiff-theme-test--clause-attrs spec t))
+                 (should-not (eq (face-attribute face :extend nil) t))
+                 (cl-loop for display in (list omnidiff-theme-test--dark-display
+                                               omnidiff-theme-test--light-display)
+                          for colors in (list dark-colors light-colors)
+                          for attrs = (omnidiff-theme-test--clause-attrs spec display) do
+                          (should (equal (plist-get (plist-get attrs :underline) :color)
+                                         (plist-get colors key)))))))))
+
+(ert-deftest omnidiff-theme-test/dual-token-decorations-preserve-syntax ()
+  "Dual operation marks use the gutter palette without replacing source faces."
+  (let* ((omnidiff-dual-overlay-foreground 'preserve-syntax)
+         (omnidiff-custom-palette nil)
+         (dark (omnidiff-theme--resolve-palette (omnidiff-theme--generic-base 'dark) 'omni-semantic))
+         (light (omnidiff-theme--resolve-palette (omnidiff-theme--generic-base 'light) 'omni-semantic))
+         (specs (omnidiff-theme--face-specs dark light)))
+    (dolist (face (append (mapcar #'cadr omnidiff-theme-test--token-marks)
+                          '(omnidiff-dual-token-active omnidiff-dual-token-counterpart
+                            omnidiff-dual-token-related)))
+      (should (facep face))
+      (let* ((spec (cadr (assq face specs)))
+             (fallback (omnidiff-theme-test--clause-attrs spec t)))
+        (should (or (plist-get fallback :underline) (plist-get fallback :box)))
+        (should-not (string-match-p "#" (prin1-to-string fallback)))
+        (dolist (clause spec)
+          (unless (equal (car clause) '((type tty)))
+            (should-not (plist-member (cdr clause) :weight))
+            (should-not (plist-member (cdr clause) :slant)))
+          (dolist (key '(:foreground :background :inherit :extend :height :width :overline :inverse-video))
+            (should-not (plist-member (cdr clause) key))))))
+    (cl-loop for display in (list omnidiff-theme-test--dark-display omnidiff-theme-test--light-display)
+             for palette in (list dark light) do
+             (cl-flet ((attr (face key)
+                         (plist-get (omnidiff-theme-test--clause-attrs (cadr (assq face specs)) display) key)))
+               (cl-loop for (_op face gutter style) in omnidiff-theme-test--token-marks
+                        for ul = (attr face :underline) do
+                        (should (equal (plist-get ul :color) (plist-get palette gutter)))
+                        (should (eq (plist-get ul :style) style)))
+               (should (equal (attr 'omnidiff-dual-token-delete :strike-through)
+                              (plist-get palette :gutter-delete)))
+               (let (colors)
+                 (dolist (face '(omnidiff-dual-token-active omnidiff-dual-token-counterpart
+                                 omnidiff-dual-token-related))
+                   (let* ((box (attr face :box)) (color (plist-get box :color)))
+                     (should (= (plist-get box :line-width) -1))
+                     (should (omnidiff-theme--parse-hex color))
+                     (should-not (member color colors))
+                     (should-not (attr face :underline))
+                     (push color colors))))))))
+
+(ert-deftest omnidiff-theme-test/dual-token-theme-changes-and-tty ()
+  "Only Dual operations use `uniform'; TTY focus cues need no boxes."
+  (omnidiff-theme-test--with-clean-state
+    (cl-letf (((symbol-function 'omnidiff-theme--active-modus-theme) (lambda () nil))
+              ((symbol-function 'display-color-cells) (lambda (&optional _disp) 256)))
+      (let ((custom-enabled-themes '(omnidiff-theme-test--rich))
+            (omnidiff-dual-overlay-foreground 'uniform)
+            (omnidiff-custom-palette nil))
+        (omnidiff-apply-theme nil t)
+        (setq omnidiff-custom-palette '((gutter-insert . "#112233") (accent . "#abcdef")
+                                        (overlay-fg . "#654321")))
+        (should (omnidiff-apply-theme))
+        (cl-flet ((attrs (face display)
+                    (omnidiff-theme-test--clause-attrs (get face 'face-defface-spec) display)))
+          (let ((display omnidiff-theme-test--rich-display))
+            (dolist (op '(insert delete update move))
+              (let ((token (attrs (omnidiff-theme-dual-token-face op) display)))
+                (should (equal (plist-get token :foreground) "#654321"))
+                (should-not (plist-member token :background))))
+            (should (equal (plist-get (plist-get (attrs 'omnidiff-dual-token-insert display) :underline) :color)
+                           "#112233"))
+            (should (equal (plist-get (plist-get (attrs 'omnidiff-dual-token-active display) :box) :color)
+                           "#abcdef")))
+          (dolist (face '(omnidiff-dual-token-active omnidiff-dual-token-counterpart
+                          omnidiff-dual-token-related))
+            (dolist (clause (get face 'face-defface-spec))
+              (should-not (plist-member (cdr clause) :foreground))
+              (should-not (plist-member (cdr clause) :background)))
+            (let ((tty (attrs face '((type tty)))))
+              (should (plist-get tty :underline))
+              (should-not (plist-member tty :box))
+              (should (equal tty (cdar (get face 'face-defface-spec))))))
+          (setq omnidiff-dual-overlay-foreground 'preserve-syntax)
+          (should (omnidiff-apply-theme))
+          (dolist (op '(insert delete update move))
+            (let ((token (attrs (omnidiff-theme-dual-token-face op) omnidiff-theme-test--rich-display)))
+              (should-not (plist-member token :foreground))
+              (should-not (plist-member token :background)))))))))
 
 (ert-deftest omnidiff-theme-test/dual-overlay-foreground-modes ()
   "`omnidiff-dual-overlay-foreground' toggles `uniform' vs `preserve-syntax'."
@@ -383,26 +422,20 @@
         (setq light-fg (plist-get (omnidiff-theme-semantic-colors) :overlay-fg))
         (should (omnidiff-theme--parse-hex dark-fg))
         (should (omnidiff-theme--parse-hex light-fg))
-        ;; `uniform' adds `:foreground' to dark and light token clauses.
-        (let ((omnidiff-dual-overlay-foreground 'uniform))
-          (should (omnidiff-apply-theme))
-          (dolist (f omnidiff-theme-test--token-faces)
-            (let* ((spec (get f 'face-defface-spec))
-                   (dark-attrs (omnidiff-theme-test--clause-attrs
-                                spec omnidiff-theme-test--dark-display))
-                   (light-attrs (omnidiff-theme-test--clause-attrs
-                                 spec omnidiff-theme-test--light-display)))
-              (should (equal (plist-get dark-attrs :foreground) dark-fg))
-              (should (equal (plist-get light-attrs :foreground) light-fg))
-              (dolist (clause spec)
-                (should-not (eq (plist-get (cdr clause) :extend) t))))))
-        ;; Switching back to `preserve-syntax' drops `:foreground' from all clauses.
-        (let ((omnidiff-dual-overlay-foreground 'preserve-syntax))
-          (should (omnidiff-apply-theme))
-          (dolist (f omnidiff-theme-test--token-faces)
-            (dolist (clause (get f 'face-defface-spec))
-              (should-not (plist-get (cdr clause) :foreground))
-              (should-not (eq (plist-get (cdr clause) :extend) t)))))))))
+        (setopt omnidiff-dual-overlay-foreground 'uniform)
+        (cl-loop for (_op face) in omnidiff-theme-test--token-marks
+                 for spec = (get face 'face-defface-spec) do
+                 (cl-loop for display in (list omnidiff-theme-test--dark-display
+                                               omnidiff-theme-test--light-display)
+                          for fg in (list dark-fg light-fg)
+                          for attrs = (omnidiff-theme-test--clause-attrs spec display) do
+                          (should (equal (plist-get attrs :foreground) fg))
+                          (should-not (plist-member attrs :background))))
+        (setopt omnidiff-dual-overlay-foreground 'preserve-syntax)
+        (cl-loop for (_op face) in omnidiff-theme-test--token-marks do
+                 (dolist (clause (get face 'face-defface-spec))
+                   (should-not (plist-member (cdr clause) :foreground))
+                   (should-not (plist-member (cdr clause) :background))))))))
 
 (ert-deftest omnidiff-theme-test/custom-palette-overrides-and-invalid-fallback ()
   "`omnidiff-custom-palette' applies valid overrides and ignores invalid values."
@@ -415,54 +448,26 @@
               omnidiff-dual-overlay-foreground 'preserve-syntax)
         (omnidiff-apply-theme nil t)
         (let ((baseline (omnidiff-theme-semantic-colors)))
-          ;; Valid hex and named color overrides apply to dark and light clauses.
-          (let ((omnidiff-custom-palette '((insert-bg . "#112233")
-                                           (delete-bg . "blue")
-                                           (accent . "#abcdef"))))
-            (should (omnidiff-apply-theme))
-            (let ((ov-colors (omnidiff-theme-semantic-colors)))
-              (should (equal (plist-get ov-colors :insert-bg) "#112233"))
-              (should (equal (plist-get ov-colors :delete-bg) "#0000ff"))
-              (should (equal (plist-get ov-colors :accent) "#abcdef"))
-              (let ((ins-spec (get 'omnidiff-token-insert 'face-defface-spec))
-                    (del-spec (get 'omnidiff-token-delete 'face-defface-spec))
-                    (act-spec (get 'omnidiff-token-active 'face-defface-spec)))
-                (should (equal (plist-get (omnidiff-theme-test--clause-attrs
-                                           ins-spec omnidiff-theme-test--dark-display)
-                                          :background)
-                               "#112233"))
-                (should (equal (plist-get (omnidiff-theme-test--clause-attrs
-                                           ins-spec omnidiff-theme-test--light-display)
-                                          :background)
-                               "#112233"))
-                (should (equal (plist-get (omnidiff-theme-test--clause-attrs
-                                           del-spec omnidiff-theme-test--dark-display)
-                                          :background)
-                               "#0000ff"))
-                (should (equal (plist-get
-                                (plist-get (omnidiff-theme-test--clause-attrs
-                                            act-spec omnidiff-theme-test--dark-display)
-                                           :box)
-                                :color)
-                               "#abcdef")))))
-          ;; Invalid override entries fall back cleanly to baseline values.
-          (let ((omnidiff-custom-palette '((insert-bg . "not-a-valid-color-xyz")
-                                           (delete-bg . nil)
-                                           (update-bg . 12345))))
-            (should (omnidiff-apply-theme))
-            (let ((fallback-colors (omnidiff-theme-semantic-colors)))
-              (should (equal (plist-get fallback-colors :insert-bg)
-                             (plist-get baseline :insert-bg)))
-              (should (equal (plist-get fallback-colors :delete-bg)
-                             (plist-get baseline :delete-bg)))
-              (should (equal (plist-get fallback-colors :update-bg)
-                             (plist-get baseline :update-bg)))
-              (should (equal (plist-get
-                              (omnidiff-theme-test--clause-attrs
-                               (get 'omnidiff-token-insert 'face-defface-spec)
-                               omnidiff-theme-test--dark-display)
-                              :background)
-                             (plist-get baseline :insert-bg))))))))))
+          (cl-flet ((mark-color (face attr display)
+                      (let ((attrs (omnidiff-theme-test--clause-attrs
+                                    (get face 'face-defface-spec) display)))
+                        (plist-get (plist-get attrs attr) :color))))
+            (setopt omnidiff-custom-palette '((gutter-insert . "#112233")
+                                              (gutter-delete . "blue")
+                                              (accent . "#abcdef")))
+            (dolist (display (list omnidiff-theme-test--dark-display omnidiff-theme-test--light-display))
+              (should (equal (mark-color 'omnidiff-dual-token-insert :underline display) "#112233"))
+              (should (equal (mark-color 'omnidiff-dual-token-delete :underline display) "#0000ff"))
+              (should (equal (mark-color 'omnidiff-dual-token-active :box display) "#abcdef")))
+            ;; Invalid values may arrive via Lisp, bypassing Custom's type check.
+            (let ((omnidiff-custom-palette '((gutter-insert . "not-a-valid-color-xyz")
+                                             (gutter-delete . nil)
+                                             (accent . 12345))))
+              (should (omnidiff-apply-theme))
+              (should (equal (omnidiff-theme-semantic-colors) baseline))
+              (should (equal (mark-color 'omnidiff-dual-token-insert :underline
+                                         omnidiff-theme-test--dark-display)
+                             (plist-get baseline :gutter-insert))))))))))
 
 ;;; Memoization, override preservation, daemon deferral, and revision caching
 
@@ -494,62 +499,59 @@
   (omnidiff-theme-test--with-clean-state
     (let ((dummy-theme 'omnidiff-theme-test--third-party)
           (orig-user-settings (copy-sequence (get 'user 'theme-settings)))
-          (orig-user-face-prop (copy-sequence (get 'omnidiff-token-insert 'theme-face))))
+          (orig-user-face-prop (copy-sequence (get 'omnidiff-dual-token-insert 'theme-face))))
       (unwind-protect
           (cl-letf (((symbol-function 'omnidiff-theme--active-modus-theme) (lambda () nil))
                     ((symbol-function 'display-color-cells) (lambda (&optional _disp) 16777216)))
-            ;; Third-party theme customizes `omnidiff-token-delete'.
+            ;; Third-party and user themes override different operation marks.
             (custom-declare-theme dummy-theme nil)
             (let ((custom--inhibit-theme-enable t))
               (custom-theme-set-faces
                dummy-theme
-               '(omnidiff-token-delete ((t :background "#440022")))))
+               '(omnidiff-dual-token-delete ((t :underline "#440022")))))
             (enable-theme dummy-theme)
-            ;; User customizes `omnidiff-token-insert' via `'user' theme (`custom-set-faces').
             (custom-theme-set-faces
              'user
-             '(omnidiff-token-insert ((t :background "#123456"))))
+             '(omnidiff-dual-token-insert ((t :underline "#123456"))))
             ;; Apply omnidiff theme with custom UI height on uncustomized `omnidiff-ui'.
             (setq omnidiff-ui-font-height 0.9)
             (should (omnidiff-apply-theme nil t))
             ;; 1. Third-party theme's `theme-settings' is NEVER polluted by omnidiff.
             (let ((settings (get dummy-theme 'theme-settings)))
               (should (= (length settings) 1))
-              (should (eq (nth 1 (car settings)) 'omnidiff-token-delete)))
+              (should (eq (nth 1 (car settings)) 'omnidiff-dual-token-delete)))
             ;; 2. User override (`custom-set-faces') is strictly preserved.
-            (should (equal (face-attribute 'omnidiff-token-insert :background nil)
-                           "#123456"))
-            (should (assq 'user (get 'omnidiff-token-insert 'theme-face)))
+            (should (equal (face-attribute 'omnidiff-dual-token-insert :underline nil) "#123456"))
+            (should (assq 'user (get 'omnidiff-dual-token-insert 'theme-face)))
             ;; 3. Third-party theme override is strictly preserved.
-            (should (equal (face-attribute 'omnidiff-token-delete :background nil)
-                           "#440022"))
-            (should (assq dummy-theme (get 'omnidiff-token-delete 'theme-face)))
+            (should (equal (face-attribute 'omnidiff-dual-token-delete :underline nil) "#440022"))
+            (should (assq dummy-theme (get 'omnidiff-dual-token-delete 'theme-face)))
             ;; 4. Uncustomized faces receive omnidiff's `face-defface-spec' cleanly.
-            (should-not (get 'omnidiff-token-update 'theme-face))
+            (should-not (get 'omnidiff-dual-token-update 'theme-face))
             (should (eql (face-attribute 'omnidiff-ui :height nil) 0.9))
-            (let* ((spec (get 'omnidiff-token-update 'face-defface-spec))
+            (let* ((spec (get 'omnidiff-dual-token-update 'face-defface-spec))
                    (rich-attrs (omnidiff-theme-test--clause-attrs
                                 spec omnidiff-theme-test--rich-display))
                    (fb-attrs (omnidiff-theme-test--clause-attrs spec t)))
               (should (= (length spec) 2))
-              (should (omnidiff-theme--parse-hex (plist-get rich-attrs :background)))
-              (should fb-attrs)
-              (should-not (omnidiff-theme--parse-hex (plist-get fb-attrs :background)))
+              (should (omnidiff-theme--parse-hex (plist-get (plist-get rich-attrs :underline) :color)))
+              (should (plist-get fb-attrs :underline))
+              (should-not (plist-get (plist-get fb-attrs :underline) :color))
               (dolist (clause spec)
                 (should-not (eq (plist-get (cdr clause) :extend) t))))
-            ;; 5. Disabling third-party theme restores `omnidiff-token-delete' to
+            ;; 5. Disabling third-party theme restores `omnidiff-dual-token-delete' to
             ;;    defface spec while keeping the `'user' override intact.
             (disable-theme dummy-theme)
-            (should-not (assq dummy-theme (get 'omnidiff-token-delete 'theme-face)))
-            (should (equal (face-attribute 'omnidiff-token-insert :background nil)
-                           "#123456")))
+            (should-not (assq dummy-theme (get 'omnidiff-dual-token-delete 'theme-face)))
+            (should-not (equal (face-attribute 'omnidiff-dual-token-delete :underline nil) "#440022"))
+            (should (equal (face-attribute 'omnidiff-dual-token-insert :underline nil) "#123456")))
         (when (memq dummy-theme custom-enabled-themes)
           (disable-theme dummy-theme))
         (setq custom-known-themes (delq dummy-theme custom-known-themes))
         (setplist dummy-theme nil)
         (put 'user 'theme-settings orig-user-settings)
-        (put 'omnidiff-token-insert 'theme-face orig-user-face-prop)
-        (custom-theme-recalc-face 'omnidiff-token-insert)))))
+        (put 'omnidiff-dual-token-insert 'theme-face orig-user-face-prop)
+        (custom-theme-recalc-face 'omnidiff-dual-token-insert)))))
 
 (ert-deftest omnidiff-theme-test/daemon-low-color-emits-dual-branches-and-defers ()
   "Low-color/daemon startup emits dark+light specs and installs one-shot frame hook."
@@ -566,7 +568,7 @@
               (should (omnidiff-apply-theme nil t))
               (should (memq #'omnidiff-theme--on-first-rich-frame
                             after-make-frame-functions))
-              (let ((spec (get 'omnidiff-token-insert 'face-defface-spec)))
+              (let ((spec (get 'omnidiff-dual-token-insert 'face-defface-spec)))
                 (should (= (length spec) 3))
                 (should (omnidiff-theme-test--clause-attrs
                          spec omnidiff-theme-test--dark-display))
@@ -588,7 +590,7 @@
                 (should (> (omnidiff-theme-revision) rev-before))
                 (should-not (memq #'omnidiff-theme--on-first-rich-frame
                                   after-make-frame-functions))
-                (let ((spec (get 'omnidiff-token-insert 'face-defface-spec)))
+                (let ((spec (get 'omnidiff-dual-token-insert 'face-defface-spec)))
                   (should (= (length spec) 2))
                   (should (omnidiff-theme-test--clause-attrs
                            spec omnidiff-theme-test--rich-display))
@@ -628,57 +630,35 @@
           (should-not (eq c4 c5))
           (should (= resolve-calls 1)))))))
 
-(ert-deftest omnidiff-theme-test/link-map-faces-and-semantic-colors ()
-  "Link-map block faces extend and derive soft washes and borders from palette."
+(ert-deftest omnidiff-theme-test/svg-link-tints-and-borders ()
+  "The SVG bridge derives subtle fills and borders without source washes."
   (omnidiff-theme-test--with-clean-state
     (cl-letf (((symbol-function 'omnidiff-theme--active-modus-theme) (lambda () nil)))
-      (let ((custom-enabled-themes nil))
-        (set-frame-parameter nil 'background-mode 'light)
-        (setq omnidiff-color-scheme 'omni-semantic
-              omnidiff-custom-palette nil)
-        (omnidiff-apply-theme nil t)
-        (should (eq (omnidiff-theme-link-face 'insert) 'omnidiff-dual-link-insert))
-        (should (eq (omnidiff-theme-link-face 'delete) 'omnidiff-dual-link-delete))
-        (should (eq (omnidiff-theme-link-face 'update) 'omnidiff-dual-link-update))
-        (should (eq (omnidiff-theme-link-face 'move) 'omnidiff-dual-link-move))
-        (should (eq (omnidiff-theme-link-face 'unknown) 'omnidiff-dual-link-update))
-        (let ((colors (omnidiff-theme-semantic-colors)))
-          (dolist (k '(:link-insert-bg :link-delete-bg :link-update-bg :link-move-bg
-                       :link-insert-border :link-delete-border
-                       :link-update-border :link-move-border))
-            (should (omnidiff-theme--parse-hex (plist-get colors k))))
-          ;; Soft link washes stay distinct from both editor bg and stronger token bg.
-          (should-not (equal (plist-get colors :link-insert-bg)
-                             (plist-get colors :bg-main)))
-          (should-not (equal (plist-get colors :link-insert-bg)
-                             (plist-get colors :insert-bg)))
-          (dolist (f '(omnidiff-dual-link-insert
-                       omnidiff-dual-link-delete
-                       omnidiff-dual-link-update
-                       omnidiff-dual-link-move))
-            (should (facep f))
-            (let* ((spec (get f 'face-defface-spec))
-                   (light-attrs (omnidiff-theme-test--clause-attrs
-                                 spec omnidiff-theme-test--light-display)))
-              (should (eq (plist-get light-attrs :extend) t))
-              (should (omnidiff-theme--parse-hex (plist-get light-attrs :background))))))
-        ;; Custom token overrides propagate automatically to derived link washes.
-        (let ((base-upd (plist-get (omnidiff-theme-semantic-colors) :link-update-bg))
-              (omnidiff-custom-palette '((update-bg . "#3366cc"))))
-          (should (omnidiff-apply-theme))
-          (should-not (equal (plist-get (omnidiff-theme-semantic-colors) :link-update-bg)
-                             base-upd)))
-        ;; Dark mode keeps link washes much subtler than token highlights.
-        (set-frame-parameter nil 'background-mode 'dark)
-        (setq omnidiff-custom-palette nil)
-        (omnidiff-apply-theme nil t)
-        (let* ((dcolors (omnidiff-theme-semantic-colors))
-               (bg (plist-get dcolors :bg-main))
-               (tok-u (plist-get dcolors :update-bg))
-               (lnk-u (plist-get dcolors :link-update-bg)))
-          (should (< (omnidiff-theme--color-distance lnk-u bg)
-                     (omnidiff-theme--color-distance tok-u bg)))
-          (should (> (omnidiff-theme--color-distance lnk-u bg) 0)))))))
+      (let ((custom-enabled-themes nil)
+            (omnidiff-color-scheme 'omni-semantic)
+            (omnidiff-custom-palette nil))
+        (dolist (mode '(dark light))
+          (set-frame-parameter nil 'background-mode mode)
+          (omnidiff-apply-theme nil t)
+          (let* ((colors (omnidiff-theme-semantic-colors))
+                 (bg (plist-get colors :bg-main)))
+            (cl-loop for (seed fill border) in
+                     '((:insert-bg :link-insert-bg :link-insert-border)
+                       (:delete-bg :link-delete-bg :link-delete-border)
+                       (:update-bg :link-update-bg :link-update-border)
+                       (:move-bg :link-move-bg :link-move-border)) do
+                     (should (omnidiff-theme--parse-hex (plist-get colors border)))
+                     (should (< 0 (omnidiff-theme--color-distance (plist-get colors fill) bg)
+                                (omnidiff-theme--color-distance (plist-get colors seed) bg))))))
+        (let ((baseline (omnidiff-theme-semantic-colors)))
+          (setopt omnidiff-custom-palette '((update-bg . "#3366cc") (gutter-update . "blue")))
+          (let ((colors (omnidiff-theme-semantic-colors)))
+            (should (equal (plist-get colors :update-bg) "#3366cc"))
+            (should (equal (plist-get colors :gutter-update) "#0000ff"))
+            (dolist (key '(:link-update-bg :link-update-border))
+              (should-not (equal (plist-get colors key) (plist-get baseline key)))))
+          (setopt omnidiff-custom-palette nil)
+          (should (equal (omnidiff-theme-semantic-colors) baseline)))))))
 
 (provide 'omnidiff-theme-test)
 ;;; omnidiff-theme-test.el ends here

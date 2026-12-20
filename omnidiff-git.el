@@ -7,14 +7,15 @@
 (require 'cl-lib)
 (require 'subr-x)
 (require 'omnidiff-engine)
-(require 'omnidiff-image)
+(require 'omnidiff-media)
+(declare-function omnidiff-image-cleanup "omnidiff-image" (&optional preserve-states-p))
+(declare-function omnidiff-image-prune-states "omnidiff-image" (files))
+(declare-function omnidiff-image-seed-blobs "omnidiff-image" (blob-table))
 (require 'omnidiff-render)
 
-(declare-function magit-toplevel "ext:magit-git" (&optional directory))
 (declare-function omnidiff-mode "omnidiff" ())
 (declare-function omnidiff-finalize-git-render "omnidiff"
-                  (buffer diff saved-loc entry-policy
-                          &optional target-file target-line target-side final-msg))
+                  (buffer diff saved-loc auto-open on-ready final-msg))
 
 (defconst omnidiff-git-file-sentinel "\x1cOMNIDIFF-FILE\x00")
 (defconst omnidiff-git-mode-sentinel "\x1cOMNIDIFF-MODE\x00")
@@ -42,18 +43,16 @@
  (omnidiff-default-preset 'minimal "Default verbosity preset for `omnidiff-mode'."
                           (choice (const minimal) (const full) (const default)))
  (omnidiff-single-file-entry 'auto "Entry view strategy for `omnidiff-diff' and `omnidiff-show'."
-                             (choice (const auto) (const overview) (const dual)))
- (omnidiff-magit-file-entry 'dual "Entry behavior for `omnidiff-diff' on a file in Magit."
-                            (choice (const dual) (const overview)))
+                             (choice (const auto) (const overview)))
  (omnidiff-after-diff-hook nil "Hook run in Overview after `omnidiff-run' renders." hook)
  (omnidiff-max-parallel (min 12 (max 4 (num-processors))) "Max concurrent `omnidiff' workers (1 = serial)." natnum)
  (omnidiff-max-parallel-blob-bytes (* 32 1024 1024) "Max blob bytes buffered per `cat-file --batch'." natnum))
 
 (cl-defstruct (omnidiff--request (:copier nil))
   (id 0) buffer proc stderr-proc workers tmpdir bin worker-flags command par-kind
-  (label "diff") repo-dir (preset 'minimal) (layout 'unified)
-  whole-updates paint-reindent-moves auto-dual target-file target-line target-side
-  origin-buf last-msg failed-event err-chunks stderr-done cancelled preserve-state
+  (label "diff") repo-dir (preset 'minimal)
+  whole-updates paint-reindent-moves auto-open on-ready navigation
+  last-msg failed-event err-chunks stderr-done cancelled preserve-state
   image-blobs preamble results queue (active 0) (done-jobs 0) (total-jobs 0)
   (done-files 0) (total-files 0) (last-progress-time 0.0)
   cat-overflow cat-rem-batches cat-entries cat-sha-targets cat-visual-shas
@@ -67,7 +66,8 @@
 (defvar-local omnidiff--diff nil)
 (defvar-local omnidiff--whole-updates nil)
 (defvar-local omnidiff--paint-reindent-moves nil)
-(defvar-local omnidiff--origin-buffer nil)
+(defvar-local omnidiff--navigation nil
+  "Optional function of FILE returning extra Dual navigation callbacks.")
 
 ;;; Request accessors & cancellation
 
@@ -80,7 +80,6 @@
  (command command "Return pending or committed Git command." omnidiff--command)
  (label label "Return pending or committed label." omnidiff--label)
  (repo-dir repo-dir "Return pending or committed repo dir." omnidiff--repo-dir)
- (layout layout "Return pending or committed layout." (or omnidiff--layout omnidiff-default-layout))
  (preset preset "Return pending or committed preset." (or omnidiff--preset omnidiff-default-preset))
  (whole-updates whole-updates "Return pending or committed `--whole-updates' setting."
                 (if (local-variable-p 'omnidiff--whole-updates) omnidiff--whole-updates omnidiff-whole-updates))
@@ -88,12 +87,6 @@
                        (if (local-variable-p 'omnidiff--paint-reindent-moves)
                            omnidiff--paint-reindent-moves omnidiff-paint-reindent-moves)))
 
-(defun omnidiff-git-update-pending-layout (layout &optional msg)
-  "Update in-flight request LAYOUT and optional MSG; return non-nil if updated."
-  (when-let* ((r (omnidiff-git-pending-request)))
-    (omnidiff-g--rset r layout layout)
-    (when msg (omnidiff-g--rset r last-msg msg))
-    t))
 
 (defun omnidiff--cleanup-request-resources (req)
   (let ((ws (omnidiff-g--r req workers)) (td (omnidiff-g--r req tmpdir)))
@@ -457,7 +450,7 @@
                             (omnidiff-file-updated f) (plist-get st :updated) (omnidiff-file-moved f) (plist-get st :moved)
                             (omnidiff-file-max-line f) (plist-get st :max-line)
                             (omnidiff-file-note f)
-                            (format "File exceeds blob size limit (%s) — press T for native omnidiff TUI"
+                            (format "File exceeds blob size limit (%s); use M-x omnidiff-open-in-tui"
                                     (omnidiff-engine-format-bytes omnidiff-max-parallel-blob-bytes)))))
                   (push f files)))))
           (when (and ppre (not (string-blank-p ppre)))
@@ -563,20 +556,23 @@
         (when pres
           (setq loc (mapcar (lambda (p) (get-text-property (point) p))
                             '(omnidiff-file omnidiff-old-line omnidiff-new-line omnidiff-side omnidiff-line))))
-        (omnidiff-image-cleanup pres)
-        (when pres (omnidiff-image-prune-states (omnidiff-diff-files diff)))
-        (when seeded (omnidiff-image-seed-blobs seeded))
+        (when (featurep 'omnidiff-image)
+          (omnidiff-image-cleanup pres)
+          (when pres (omnidiff-image-prune-states (omnidiff-diff-files diff))))
+        (when (and seeded (> (hash-table-count seeded) 0))
+          (require 'omnidiff-image)
+          (omnidiff-image-seed-blobs seeded))
         (unless (or pres (and (equal dir omnidiff--repo-dir) (equal cmd omnidiff--command)))
           (setq omnidiff--reviewed-files nil))
         (setq omnidiff--active-request nil default-directory dir omnidiff--command cmd omnidiff--repo-dir dir
               omnidiff--label (omnidiff-g--r req label) omnidiff--preset (omnidiff-g--r req preset)
-              omnidiff--layout (omnidiff-g--r req layout) omnidiff--whole-updates (omnidiff-g--r req whole-updates)
+              omnidiff--whole-updates (omnidiff-g--r req whole-updates)
               omnidiff--paint-reindent-moves (omnidiff-g--r req paint-reindent-moves)
-              omnidiff--origin-buffer (or (omnidiff-g--r req origin-buf) omnidiff--origin-buffer)
+              omnidiff--navigation (omnidiff-g--r req navigation)
               omnidiff--diff diff))
       (omnidiff-finalize-git-render
-       buf diff loc (omnidiff-g--r req auto-dual) (omnidiff-g--r req target-file)
-       (omnidiff-g--r req target-line) (omnidiff-g--r req target-side) (omnidiff-g--r req last-msg)))))
+       buf diff loc (omnidiff-g--r req auto-open)
+       (omnidiff-g--r req on-ready) (omnidiff-g--r req last-msg)))))
 
 (defun omnidiff-git--spawn-command (req cmd serial-p on-success)
   "Spawn Git CMD for REQ and invoke ON-SUCCESS with stdout on exit 0."
@@ -811,22 +807,37 @@
                      (error (omnidiff-git--fail-request req (format "Omnidiff failed: %s" (error-message-string e)))))))
                "git cat-file --batch-check" shas))))))))))
 
+(defun omnidiff-g--untracked (request raw)
+  "Compare the NUL-delimited untracked files in RAW against /dev/null.
+Use the same bounded worker pool as an ordinary Git request."
+  (let* ((dir (omnidiff-g--r request repo-dir))
+         (entries
+          (cl-loop for name in (split-string raw "\0" t)
+                   for path = (decode-coding-string name 'utf-8-unix)
+                   for full = (omnidiff-engine-expand-repo-path path dir)
+                   when (or (file-symlink-p full) (file-regular-p full))
+                   collect (make-omnidiff--git-entry
+                            :status "A" :path path :new-path path :new-sha (make-string 40 ?0)
+                            :new-mode (if (file-symlink-p full) "120000" "100644")))))
+    (pcase-let ((`(,results . ,jobs)
+                 (omnidiff--prepare-parallel-work
+                  nil nil entries (lambda () (omnidiff-g--tmpdir request)) dir)))
+      (omnidiff-git--launch-workers request nil results jobs))))
+
 ;;; Public async runner entrypoint
 
-(cl-defun omnidiff-run (buffer command &optional label repo-dir preset layout
-                               status-message preserve-state-p auto-dual-p
-                               (whole-updates nil whole-updates-supplied-p)
-                               (paint-reindent-moves nil paint-reindent-moves-supplied-p)
-                               target-spec)
-  "Run Git COMMAND with `omnidiff' and render the result in BUFFER."
+(cl-defun omnidiff-run (buffer command &optional label repo-dir preset
+                               &key status-message preserve-state-p auto-open on-ready navigation
+                               (whole-updates omnidiff-whole-updates)
+                               (paint-reindent-moves omnidiff-paint-reindent-moves))
+  "Run Git COMMAND with OmniDiff in BUFFER.
+ON-READY may consume the resulting BUFFER and diff before presentation.
+NAVIGATION supplies file-specific callbacks when opening Dual."
   (let* ((bin (or (executable-find omnidiff-executable)
                   (user-error "Cannot find %s in exec-path" omnidiff-executable)))
-         (dir (or repo-dir (and (fboundp 'magit-toplevel) (magit-toplevel))
-                  (locate-dominating-file default-directory ".git") default-directory))
+         (dir (or repo-dir (locate-dominating-file default-directory ".git") default-directory))
          (default-directory dir) (apreset (or preset omnidiff-default-preset))
-         (alayout (or layout (with-current-buffer buffer (omnidiff-git-effective-layout))))
-         (awhole (and (if whole-updates-supplied-p whole-updates omnidiff-whole-updates) t))
-         (areind (and (if paint-reindent-moves-supplied-p paint-reindent-moves omnidiff-paint-reindent-moves) t))
+         (awhole (and whole-updates t)) (areind (and paint-reindent-moves t))
          (alabel (or label "diff")) (flags (omnidiff-engine-build-args apreset awhole areind))
          (par (omnidiff--git-parallel-spec command))
          (smsg (or status-message (format "Running omnidiff (%s)..." alabel))) req)
@@ -836,14 +847,14 @@
       (setq req (make-omnidiff--request
                  :id (cl-incf omnidiff--request-id) :buffer buffer :bin bin :worker-flags flags
                  :command command :par-kind (car par) :label alabel :repo-dir dir
-                 :preset apreset :layout alayout :whole-updates awhole :paint-reindent-moves areind
-                 :auto-dual (cond ((eq auto-dual-p 'force) 'dual) (auto-dual-p omnidiff-single-file-entry))
-                 :target-file (plist-get target-spec :file) :target-line (plist-get target-spec :line)
-                 :target-side (plist-get target-spec :side) :origin-buf (plist-get target-spec :origin-buf)
+                 :preset apreset :whole-updates awhole :paint-reindent-moves areind
+                 :auto-open auto-open :on-ready on-ready :navigation navigation
                  :last-msg smsg :preserve-state (and preserve-state-p t))))
-    (prog1 (if par
-               (omnidiff-git--spawn-command req (cdr par) nil (lambda (m) (omnidiff-g--start-parallel req m)))
-             (omnidiff-git--spawn-command req command t (lambda (r) (omnidiff-g--commit req r))))
+    (prog1 (cond
+            ((and (equal (car command) "git") (equal (nth 2 command) "ls-files"))
+             (omnidiff-git--spawn-command req command nil (lambda (raw) (omnidiff-g--untracked req raw))))
+            (par (omnidiff-git--spawn-command req (cdr par) nil (lambda (m) (omnidiff-g--start-parallel req m))))
+            (t (omnidiff-git--spawn-command req command t (lambda (r) (omnidiff-g--commit req r)))))
       (message "%s" smsg))))
 
 (provide 'omnidiff-git)

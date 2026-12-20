@@ -46,9 +46,8 @@
  (omnidiff-custom-palette nil
   "Alist of `(KEY . HEX)' overrides over the resolved theme palette."
   (alist :key-type (choice (const insert-bg) (const delete-bg) (const update-bg) (const move-bg)
-                           (const cross-highlight-bg) (const active-bg) (const overlay-fg)
-                           (const gutter-insert) (const gutter-delete) (const gutter-update)
-                           (const gutter-move) (const accent) (const border))
+                           (const gutter-insert) (const gutter-delete) (const gutter-update) (const gutter-move)
+                           (const overlay-fg) (const accent) (const border))
          :value-type (choice (const nil) string)))
  (omnidiff-dual-overlay-foreground 'preserve-syntax
   "Foreground strategy in token highlights (`preserve-syntax' or `uniform')."
@@ -82,13 +81,6 @@
  (:map "omnidiff-lineno-%s" (lambda (f) `(:inherit ,(if f `(omnidiff-lineno ,f) 'omnidiff-lineno)))
        ((added success) (removed error) (changed warning) (moved nil)))
  (moved-indicator (:foreground "grey50") "Moved rail marker.")
- (added (:inherit diff-added :extend t) "Inserted line.")
- (added-refine (:inherit diff-refine-added :weight medium) "Inserted span.")
- (removed (:inherit diff-removed :extend t) "Deleted line.")
- (removed-refine (:inherit diff-refine-removed :weight medium) "Deleted span.")
- (changed (:inherit diff-changed :extend t) "Updated line.")
- (changed-refine (:inherit diff-refine-changed :weight bold) "Updated span.")
- (moved (:extend t) "Moved line.")
  (commit-hash (:weight bold) "Commit hash.") (commit-meta (:inherit shadow) "Commit metadata.")
  (image-bar (:inherit (omnidiff-ui header-line) :extend t) "Image toolbar strip.")
  (image-mode-active (:inherit (omnidiff-ui highlight) :weight bold) "Active image mode.")
@@ -98,12 +90,13 @@
  (image-divider (:inherit omnidiff-file-accent :weight bold) "Swipe divider.")
  (image-frame (:inherit shadow) "Image frame border.")
  (image-diff-highlight (:foreground "magenta") "Pixel-diff highlight.")
- (token-insert (:inherit diff-refine-added) "Token insert.")
- (token-delete (:inherit diff-refine-removed) "Token delete.")
- (token-update (:inherit diff-refine-changed) "Token update.")
- (token-move (:underline t) "Token move.")
- (token-cross-highlight (:inherit highlight) "Counterpart highlight.")
- (token-active (:box (:line-width -1)) "Focused stop accent.")
+ (dual-token-insert (:underline t) "Inserted source token.")
+ (dual-token-delete (:underline t :strike-through t) "Deleted source token.")
+ (dual-token-update (:underline (:style dots)) "Updated source token.")
+ (dual-token-move (:underline (:style dashes)) "Moved source token.")
+ (dual-token-active (:box (:line-width -1) :underline (:style double-line)) "Focused Dual token.")
+ (dual-token-counterpart (:box (:line-width -1)) "Focused token's Dual counterpart.")
+ (dual-token-related (:underline (:style double-line)) "Related Dual token.")
  (:map "omnidiff-dual-header-%s" (lambda (a) a)
        ((before (:inherit omnidiff-side-before)) (after (:inherit omnidiff-side-after))
         (meta (:inherit (omnidiff-ui shadow))) (before-inactive (:inherit (omnidiff-ui shadow)))
@@ -112,8 +105,6 @@
  (dual-fold-banner (:inherit omnidiff-gap :extend t))
  (:map "omnidiff-dual-gutter-%s" (lambda (f) `(:inherit (omnidiff-ui ,f) :weight bold))
        ((insert success) (delete error) (update warning) (move shadow)))
- (:map "omnidiff-dual-link-%s" (lambda (f) `(:inherit ,f :extend t))
-       ((insert omnidiff-added) (delete omnidiff-removed) (update omnidiff-changed) (move omnidiff-moved)))
  (summary-badge (:inherit omnidiff-header-badge) "Semantic summary badge.")
  (:map "omnidiff-container-member-%s" (lambda (f) `(:inherit (omnidiff-ui ,f) :weight semi-bold))
        ((changed warning) (added success) (removed error))))
@@ -125,7 +116,7 @@
   "Normal hook run after `omnidiff-apply-theme' updates palette faces.")
 
 (defconst omnidiff-theme--semantic-color-keys
-  '(:insert-bg :delete-bg :update-bg :move-bg :cross-bg :active-bg
+  '(:insert-bg :delete-bg :update-bg :move-bg
     :overlay-fg :bg-main :bg-chrome :bg-card :border :fg-main :fg-dim
     :accent :gutter-insert :gutter-delete :gutter-update :gutter-move
     :link-insert-bg :link-delete-bg :link-update-bg :link-move-bg
@@ -137,23 +128,10 @@
   "Return precedence rank for diff operation OP (higher wins)."
   (pcase op ('update 3) ((or 'insert 'delete) 2) ('move 1) (_ 0)))
 
-(defun omnidiff-theme-token-face (op)
-  "Return semantic token face symbol for diff operation OP."
-  (pcase op ('insert 'omnidiff-token-insert) ('delete 'omnidiff-token-delete)
-         ('move 'omnidiff-token-move) (_ 'omnidiff-token-update)))
-
-(defun omnidiff-theme-link-face (op)
-  "Return soft link-map block wash face symbol for diff operation OP."
-  (pcase op ('insert 'omnidiff-dual-link-insert) ('delete 'omnidiff-dual-link-delete)
-         ('move 'omnidiff-dual-link-move) (_ 'omnidiff-dual-link-update)))
-
-(defun omnidiff-theme-cycle-color-scheme ()
-  "Cycle `omnidiff-color-scheme', re-apply faces, and return the new scheme."
-  (setq omnidiff-color-scheme
-        (pcase omnidiff-color-scheme ('omni-semantic 'calm-modus)
-               ('calm-modus 'neutral-paper) (_ 'omni-semantic)))
-  (omnidiff-apply-theme)
-  omnidiff-color-scheme)
+(defun omnidiff-theme-dual-token-face (op)
+  "Return the token face shared by Overview and Dual for diff operation OP."
+  (pcase op ('insert 'omnidiff-dual-token-insert) ('delete 'omnidiff-dual-token-delete)
+         ('move 'omnidiff-dual-token-move) (_ 'omnidiff-dual-token-update)))
 
 ;;; Color utilities
 
@@ -229,14 +207,13 @@
        :border (c 'border (bl bg fg 0.22)) :fg-main fg :fg-dim (c 'fg-dim (bl fg bg 0.45))
        :accent (c 'blue-warmer bc) :blue-cooler bc :accent-green (c 'green (c 'green-cooler fa))
        :accent-red (c 'red (c 'red-warmer fr)) :accent-yellow (c 'yellow (c 'yellow-warmer fc))
-       :nuances (list :bg-added-faint af :bg-added-refine ar :fg-added fa :bg-removed-faint rf
-                      :bg-removed-refine rr :fg-removed fr :bg-changed-faint cf :bg-changed-refine cr
+       :nuances (list :bg-added-faint af :fg-added fa :bg-removed-faint rf :fg-removed fr
+                      :bg-changed-faint cf :bg-changed-refine cr
                       :fg-changed fc :green-faint (c 'green-faint fa) :red-faint (c 'red-faint fr)
                       :yellow-faint yf :indigo (c 'indigo (c 'magenta-cooler (funcall dl "#b4a7f0" "#5c4bb8")))
                       :bg-green-nuanced (c 'bg-green-nuanced af) :bg-sage (c 'bg-sage ar)
                       :bg-plum (if bmn (bl rr bmn 0.45) (bl rr dim 0.42))
-                      :bg-ochre (c 'bg-ochre cr) :fg-ochre (c 'fg-ochre yf)
-                      :bg-lavender (c 'bg-lavender bbn) :raw-moved bbn :accent-cyan (c 'cyan bc))))))
+                      :bg-ochre (c 'bg-ochre cr) :bg-lavender (c 'bg-lavender bbn) :raw-moved bbn)))))
 
 (defun omnidiff-theme--generic-base (&optional background-mode)
   (let* ((fmode (or (frame-parameter nil 'background-mode) 'light))
@@ -291,8 +268,7 @@
                           dark-p bg-main bg-dim bg-inactive bg-active bg-card bg-chrome
                           border fg-main fg-dim accent blue-cooler accent-green accent-red
                           accent-yellow nuances) base))
-    (let* ((scheme (if (memq scheme '(omni-semantic calm-modus neutral-paper)) scheme 'omni-semantic))
-           (omni (eq scheme 'omni-semantic)) (calm (eq scheme 'calm-modus)) (neut (eq scheme 'neutral-paper)))
+    (let ((calm (eq scheme 'calm-modus)) (neut (eq scheme 'neutral-paper)))
       (cl-flet ((bl (a b r) (omnidiff-theme--blend-hex a b r))
                 (cu (k fb) (or (when-let* ((v (cdr (assq k omnidiff-custom-palette))))
                                  (omnidiff-theme-color-hex v)) fb))
@@ -300,13 +276,11 @@
                 (dl (d l) (if dark-p d l))
                 (sc (o c n) (cond (calm c) (neut n) (t o))))
         (let* ((border (cu 'border border)) (accent (cu 'accent accent))
-               (cyan (nu :accent-cyan blue-cooler)) (grey (dl "#9aa0a6" "#6e7781"))
+               (grey (dl "#9aa0a6" "#6e7781"))
                (indigo (nu :indigo (dl "#b4a7f0" "#5c4bb8")))
                (fm (dl 0.80 0.88)) (rm (dl 0.62 0.76)) (lm (dl 0.25 0.10)) (pm (dl 0.32 0.22))
-               (bg-af (nu :bg-added-faint (bl accent-green bg-main fm)))
-               (bg-ar (nu :bg-added-refine (bl accent-green bg-main rm))) (fg-a (nu :fg-added accent-green))
-               (bg-rf (nu :bg-removed-faint (bl accent-red bg-main fm)))
-               (bg-rr (nu :bg-removed-refine (bl accent-red bg-main rm))) (fg-r (nu :fg-removed accent-red))
+               (bg-af (nu :bg-added-faint (bl accent-green bg-main fm))) (fg-a (nu :fg-added accent-green))
+               (bg-rf (nu :bg-removed-faint (bl accent-red bg-main fm))) (fg-r (nu :fg-removed accent-red))
                (bg-cf (nu :bg-changed-faint (bl accent-yellow bg-main fm)))
                (bg-cr (nu :bg-changed-refine (bl accent-yellow bg-main rm))) (fg-c (nu :fg-changed accent-yellow))
                (gf (nu :green-faint (bl accent-green fg-main lm)))
@@ -315,9 +289,8 @@
                (bg-sage (nu :bg-sage (bl (bl accent-green fg-dim 0.30) bg-main (dl 0.76 0.80))))
                (bg-plum (nu :bg-plum (bl (bl accent-red indigo 0.30) bg-main (dl 0.74 0.78))))
                (bg-ochre (nu :bg-ochre (bl (bl accent-yellow fg-dim 0.28) bg-main (dl 0.78 0.80))))
-               (fg-ochre (nu :fg-ochre yf)) (bg-lav (nu :bg-lavender (bl indigo bg-main (dl 0.74 0.82))))
+               (bg-lav (nu :bg-lavender (bl indigo bg-main (dl 0.74 0.82))))
                (raw-mov (nu :raw-moved (bl grey bg-main (dl 0.82 0.90))))
-               (fg-soft (bl fg-main fg-dim 0.16)) (pfg (bl fg-main fg-dim 0.22))
                (pg (bl accent-green fg-dim pm)) (pr (bl accent-red fg-dim pm)) (py (bl accent-yellow fg-dim pm))
                (pgr (bl fg-dim bg-main (dl 0.20 0.15))) (nbg (dl 0.74 0.82)) (lbg (dl 0.88 0.93))
                (ins-bg (cu 'insert-bg (sc (bl accent-green bg-main (dl 0.68 0.74)) bg-sage (bl pg bg-main nbg))))
@@ -326,11 +299,6 @@
                                           (if (and dark-p (plist-get nuances :bg-ochre)) (bl bg-ochre bg-main 0.22) bg-ochre)
                                           (bl py bg-main nbg))))
                (mov-bg (cu 'move-bg (sc (bl grey bg-main (dl 0.72 0.76)) bg-lav (bl pgr bg-main nbg))))
-               (x-bg (cu 'cross-highlight-bg (sc (bl cyan bg-main (dl 0.66 0.68))
-                                                 (bl (bl cyan indigo 0.35) bg-main (dl 0.68 0.76))
-                                                 (bl (bl cyan fg-dim 0.25) bg-main (dl 0.68 0.76)))))
-               (act-bg (cu 'active-bg (bl accent bg-main (if omni (dl 0.68 0.82) (dl 0.74 0.86)))))
-               (ov-fg (cu 'overlay-fg fg-main))
                (gi (cu 'gutter-insert (if neut pg (if dark-p (bl accent-green fg-main 0.15) accent-green))))
                (gd (cu 'gutter-delete (if neut pr (if dark-p (bl accent-red fg-main 0.15) accent-red))))
                (gu (cu 'gutter-update (if neut py (if dark-p (bl accent-yellow fg-main 0.12) accent-yellow))))
@@ -342,28 +310,21 @@
                 :accent accent :hunk-accent (if dark-p (bl accent fg-dim 0.25) accent)
                 :fg-main fg-main :fg-dim fg-dim :blue-cooler blue-cooler
                 :add-bg (sc (bl accent-green bg-main lbg) (if dark-p (bl bg-gn bg-main 0.38) bg-af) (bl pg bg-main lbg))
-                :add-fg (sc fg-main (if dark-p (bl fg-soft gf 0.45) fg-a) pfg)
-                :add-ref-bg (if calm (dl bg-sage bg-ar) ins-bg)
                 :add-gut-fg (if calm (cu 'gutter-insert (if dark-p (bl gf fg-dim 0.30) fg-a)) gi)
                 :rem-bg (sc (bl accent-red bg-main lbg) (if dark-p (bl bg-rf bg-main 0.40) bg-rf) (bl pr bg-main lbg))
-                :rem-fg (sc fg-main (if dark-p (bl fg-soft fg-r 0.45) fg-r) pfg)
-                :rem-ref-bg (if calm (dl bg-plum bg-rr) del-bg)
                 :rem-gut-fg (if calm (cu 'gutter-delete (if dark-p (bl rf fg-dim 0.30) fg-r)) gd)
                 :chg-bg (sc (bl accent-yellow bg-main lbg) (if dark-p (bl bg-cf bg-main 0.35) bg-cf) (bl py bg-main lbg))
-                :chg-fg (sc fg-main (if dark-p (bl fg-soft fg-ochre 0.55) fg-c) pfg)
                 :chg-ref-bg (if calm (dl bg-ochre bg-cr) upd-bg)
                 :chg-gut-fg (if calm (cu 'gutter-update (if dark-p (bl yf fg-dim 0.25) fg-c)) gu)
                 :mov-bg (sc (bl grey bg-main (dl 0.86 0.92)) (if dark-p (bl bg-lav bg-main 0.72) raw-mov)
                             (bl pgr bg-main (dl 0.85 0.90)))
-                :mov-fg (sc fg-soft (if dark-p (bl fg-main fg-dim 0.22) fg-main) pfg)
-                :mov-gut-fg gm :ref-fg (sc ov-fg (if dark-p fg-soft fg-main) (bl fg-main fg-dim 0.08))
-                :ref-weight (if calm 'semi-bold 'normal)
+                :mov-gut-fg gm
                 :side-before-bg (if dark-p (bl bg-rf bg-dim 0.35) bg-rf)
                 :side-after-bg (if dark-p (bl bg-gn bg-dim 0.35) bg-af)
                 :stat-add-fg (if neut pg (dl gf fg-a)) :stat-rem-fg (if neut pr (dl rf fg-r))
                 :stat-chg-fg (if neut py (dl yf fg-c)) :stat-mov-fg (if calm indigo gm)
                 :insert-bg ins-bg :delete-bg del-bg :update-bg upd-bg :move-bg mov-bg
-                :cross-bg x-bg :active-bg act-bg :overlay-fg ov-fg
+                :overlay-fg (cu 'overlay-fg fg-main)
                 :gutter-insert gi :gutter-delete gd :gutter-update gu :gutter-move gm
                 :link-insert-bg (bl ins-bg bg-main lkm) :link-delete-bg (bl del-bg bg-main lkm)
                 :link-update-bg (bl upd-bg bg-main lkm) :link-move-bg (bl mov-bg bg-main (dl 0.74 0.64))
@@ -374,6 +335,7 @@
   (cl-flet ((g (k) (plist-get p k)))
     (let ((ufg (when (eq omnidiff-dual-overlay-foreground 'uniform) (list :foreground (g :overlay-fg))))
           (fr (omnidiff-theme--blend-hex (g :border) (g :bg-main) 0.35))
+          (counterpart (if (equal (g :accent) (g :fg-dim)) (g :fg-main) (g :fg-dim)))
           (ul `(:color ,(g :border) :position t))
           (box `(:line-width -1 :color ,(g :border))))
       `(,@(cl-loop for (f bg fg w) in '((header-line :bg-main :fg-dim nil) (header-badge :bg-card :accent bold)
@@ -409,25 +371,23 @@
         (omnidiff-side-before :inherit omnidiff-ui :background ,(g :side-before-bg) :foreground ,(g :rem-gut-fg) :weight semi-bold)
         (omnidiff-side-after :inherit omnidiff-ui :background ,(g :side-after-bg) :foreground ,(g :add-gut-fg) :weight semi-bold)
         (omnidiff-moved-indicator :foreground ,(g :mov-gut-fg))
-        ,@(cl-loop for (f bg fg) in '((added :add-bg :add-fg) (removed :rem-bg :rem-fg) (changed :chg-bg :chg-fg) (moved :mov-bg :mov-fg))
-                   collect `(,(intern (format "omnidiff-%s" f)) :background ,(g bg) :foreground ,(g fg) :extend t))
-        ,@(cl-loop for (f k) in '((added-refine :add-ref-bg) (removed-refine :rem-ref-bg) (changed-refine :chg-ref-bg))
-                   collect `(,(intern (format "omnidiff-%s" f)) :background ,(g k) :foreground ,(g :ref-fg) :weight ,(g :ref-weight)))
         (omnidiff-commit-hash :foreground ,(g :blue-cooler) :weight bold) (omnidiff-commit-meta :foreground ,(g :fg-dim))
         (omnidiff-image-mode-active :inherit omnidiff-ui :background ,(g :bg-card) :foreground ,(g :accent) :weight bold)
         (omnidiff-image-meta :inherit omnidiff-ui :foreground ,(g :fg-dim)) (omnidiff-image-divider :foreground ,(g :accent) :weight bold)
         (omnidiff-image-frame :foreground ,(omnidiff-theme--blend-hex (g :border) (g :bg-main) 0.30))
         (omnidiff-image-diff-highlight :foreground ,(if (g :dark-p) "#e65c8e" "#c82d63"))
-        ,@(cl-loop for (f k) in '((insert :insert-bg) (delete :delete-bg) (update :update-bg) (move :move-bg))
-                   collect `(,(intern (format "omnidiff-token-%s" f)) :background ,(g k) ,@ufg))
-        (omnidiff-token-cross-highlight :background ,(g :cross-bg) :underline (:color ,(g :blue-cooler) :style line) ,@ufg)
-        (omnidiff-token-active :background ,(g :active-bg) :box (:line-width -1 :color ,(g :accent)) ,@ufg)
+        ;; Only operation marks honor `uniform'.  Never supply a source background.
+        (omnidiff-dual-token-insert :underline (:color ,(g :gutter-insert) :style line) ,@ufg)
+        (omnidiff-dual-token-delete :underline (:color ,(g :gutter-delete) :style line) :strike-through ,(g :gutter-delete) ,@ufg)
+        (omnidiff-dual-token-update :underline (:color ,(g :gutter-update) :style dots) ,@ufg)
+        (omnidiff-dual-token-move :underline (:color ,(g :gutter-move) :style dashes) ,@ufg)
+        (omnidiff-dual-token-active :box (:line-width -1 :color ,(g :accent)))
+        (omnidiff-dual-token-counterpart :box (:line-width -1 :color ,counterpart))
+        (omnidiff-dual-token-related :box (:line-width -1 :color ,(omnidiff-theme--blend-hex (g :accent) (g :bg-main) 0.55)))
         (omnidiff-dual-fold-banner :inherit omnidiff-ui :background ,(g :bg-chrome) :foreground ,(g :fg-dim)
                                    :slant italic :overline ,fr :underline (:color ,fr :position t) :extend t)
         ,@(cl-loop for (f k) in '((insert :gutter-insert) (delete :gutter-delete) (update :gutter-update) (move :gutter-move))
                    collect `(,(intern (format "omnidiff-dual-gutter-%s" f)) :inherit omnidiff-ui :foreground ,(g k) :weight bold))
-        ,@(cl-loop for (f k) in '((insert :link-insert-bg) (delete :link-delete-bg) (update :link-update-bg) (move :link-move-bg))
-                   collect `(,(intern (format "omnidiff-dual-link-%s" f)) :background ,(g k) :extend t))
         (omnidiff-summary-badge :inherit omnidiff-ui :background ,(g :bg-card) :foreground ,(g :accent) :weight semi-bold :box ,box)
         ,@(cl-loop for (f k) in '((changed :gutter-update) (added :gutter-insert) (removed :gutter-delete))
                    collect `(,(intern (format "omnidiff-container-member-%s" f)) :inherit omnidiff-ui :foreground ,(g k) :weight semi-bold))))))
@@ -438,12 +398,17 @@
     (cons `(omnidiff-ui ((t ,@(when omnidiff-ui-font-height (list :height omnidiff-ui-font-height)))))
           (cl-loop for e in primary for le = (pop light)
                    for fb = (cdr (assq t (get (car e) 'face-defface-spec)))
-                   collect (list (car e)
-                                 (if light-palette
-                                     (list (cons '((class color) (min-colors 88) (background dark)) (cdr e))
-                                           (cons '((class color) (min-colors 88) (background light)) (cdr le))
-                                           (cons t fb))
-                                   (list (cons '((class color) (min-colors 88)) (cdr e)) (cons t fb))))))))
+                   ;; Even rich terminals lack boxes.  Limit font emphasis to fixed TTY cells.
+                   for tty = (pcase (car e)
+                               ('omnidiff-dual-token-active '(:weight bold :underline (:style double-line)))
+                               ('omnidiff-dual-token-counterpart '(:slant italic :underline t))
+                               ('omnidiff-dual-token-related fb))
+                   for spec = (if light-palette
+                                  (list (cons '((class color) (min-colors 88) (background dark)) (cdr e))
+                                        (cons '((class color) (min-colors 88) (background light)) (cdr le))
+                                        (cons t fb))
+                                (list (cons '((class color) (min-colors 88)) (cdr e)) (cons t fb)))
+                   collect (list (car e) (if tty (cons (cons '((type tty)) tty) spec) spec))))))
 
 (defun omnidiff-theme--active-modus-theme ()
   (when (and (fboundp 'modus-themes-get-current-theme) (fboundp 'modus-themes-get-color-value))

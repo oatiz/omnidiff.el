@@ -1,11 +1,19 @@
-;;; omnidiff-render.el --- Buffer renderer and layouts for omnidiff -*- lexical-binding: t; -*-
+;;; omnidiff-render.el --- Unified Overview renderer for omnidiff -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 oatiz | GPL-3.0-or-later | https://github.com/oatiz/omnidiff.el
 
 ;;; Code:
 
 (require 'cl-lib) (require 'subr-x) (require 'text-property-search)
-(require 'omnidiff-theme) (require 'omnidiff-engine) (require 'omnidiff-image)
+(require 'omnidiff-theme) (require 'omnidiff-engine) (require 'omnidiff-media)
+(defvar omnidiff-image-header-map)
+(declare-function omnidiff-image-insert-body "omnidiff-image" (file pic &optional hunk-root-p))
+(declare-function omnidiff-image-header-stats "omnidiff-image" (file))
+(declare-function omnidiff-image-should-render-preview-p "omnidiff-image" (pic))
+(declare-function omnidiff-image-card-ov-at "omnidiff-image" (&optional pos))
+(declare-function omnidiff-image-begin-render "omnidiff-image" ())
+(declare-function omnidiff-image-on-window-resize "omnidiff-image" (&optional frame-or-win))
+(declare-function omnidiff-image-prefetch-blobs "omnidiff-image" (files repo-dir))
 (declare-function nxml-mode "nxml-mode" ())
 (declare-function omnidiff-toggle-fold "omnidiff" ())
 (declare-function omnidiff-jump-to-source "omnidiff" ())
@@ -19,7 +27,7 @@
   (defmacro omr--defstructs (&rest specs)
     (cons 'progn (mapcar (lambda (s) `(cl-defstruct (,(car s) (:copier nil))
                                         ,@(mapcar (lambda (sl) (if (and (consp sl) (= (length sl) 3)) `(,(car sl) ,(cadr sl) :type ,(nth 2 sl)) sl)) (cdr s)))) specs)))
-  (dolist (sp '((omr--os "omnidiff-op-style-") (omr--hs "omnidiff-header-span-") (omr--sm "omnidiff-render--sbs-metrics-")
+  (dolist (sp '((omr--os "omnidiff-op-style-") (omr--hs "omnidiff-header-span-")
                 (omr--sp "omnidiff-json-span-") (omr--c "omnidiff-json-line-cell-") (omr--ar "omnidiff-json-aligned-row-")
                 (omr--rm "omnidiff-json-row-meta-") (omr--pl "omnidiff-json-render-plan-") (omr--f "omnidiff-file-")
                 (omr--jd "omnidiff-json-diff-") (omr--js "omnidiff-json-side-") (omr--jr "omnidiff-json-range-") (omr--pi "omnidiff-picture-info-")))
@@ -27,23 +35,19 @@
   (defmacro omr--p (s face) `(propertize ,s 'face ,face))
   (defmacro omr--al (spec face) `(propertize " " 'face ,face 'display (list 'space :align-to ,spec)))
   (defmacro omr--props (beg end &rest kv) `(add-text-properties ,beg ,end (list ,@kv)))
-  (defmacro omr--lf (op hstyle)
-    `(let ((op ,op)) (if (or (eq ,hstyle 'token) (eq op 'context)) 'default
-                       (cl-ecase op (insert 'omnidiff-added) (delete 'omnidiff-removed) (update 'omnidiff-changed) (move 'omnidiff-moved)))))
-  (defmacro omr--layout () '(or omnidiff--layout omnidiff-default-layout))
   (defmacro omr--win () '(or (get-buffer-window (current-buffer) t) (selected-window)))
   (defmacro omr--tri (face) `(let ((p (point))) (insert (omr--p "▼" ,face)) (omnidiff-r--ov p (point))))
-  (defmacro omr--nl (lf) `(let ((f ,lf)) (if (eq f 'default) "\n" (omr--p "\n" f))))
   (defmacro omr--mode-chg-p (file)
     `(let ((f ,file)) (and (omr--f f old-mode) (omr--f f new-mode) (not (string= (omr--f f old-mode) (omr--f f new-mode))) (not (memq (omr--f f status) '(added deleted))))))
   (defmacro omr--no-hunks-p (jd bin)
     `(and ,bin (let* ((d ,jd) (b (omr--jd d before)) (a (omr--jd d after))) (not (or (and b (omr--js b hunks)) (and a (omr--js a hunks)))))))
-  (defmacro omr--with-caches (reuse &rest body)
-    `(let ((omnidiff-render--sbs-metrics-cache (or (and ,reuse omnidiff-render--sbs-metrics-cache) (make-hash-table :test #'eql :size 4)))
-           (omnidiff-render--pixel-width-cache (or (and ,reuse omnidiff-render--pixel-width-cache) (make-hash-table :test 'omnidiff-render--props-equal :size 64))))
+  (defmacro omr--with-width-cache (reuse &rest body)
+    `(let ((omnidiff-render--pixel-width-cache
+            (or (and ,reuse omnidiff-render--pixel-width-cache)
+                (make-hash-table :test 'omnidiff-render--props-equal :size 64))))
        ,@body))
   (defmacro omr--mutate (reuse respect beg pre-end post-end old-len &rest body)
-    `(omr--with-caches ,reuse
+    `(omr--with-width-cache ,reuse
        (let ((inhibit-read-only t) (gc-cons-threshold most-positive-fixnum) (gc-cons-percentage 0.8) (run-h (or (not ,respect) (not inhibit-modification-hooks))))
          (when run-h (run-hook-with-args 'before-change-functions ,beg ,pre-end))
          (let ((inhibit-modification-hooks t)) ,@body)
@@ -52,10 +56,6 @@
 ;;; Customization, buffer-local state & structures
 
 (omr--defcustoms
- (omnidiff-default-layout 'unified "Default diff layout: `unified', `side-by-side', or `stacked'."
-  (choice (const :tag "Unified (interleaved)" unified) (const :tag "Side-by-side (two columns)" side-by-side) (const :tag "Stacked (BEFORE then AFTER)" stacked)))
- (omnidiff-overview-highlight-style 'token "Diff highlight style: `token', `subtle-line', or `traditional'."
-  (choice (const :tag "Token only (Only What Changed)" token) (const :tag "Subtle line tint + tokens" subtle-line) (const :tag "Traditional full-line wash" traditional)))
  (omnidiff-overview-syntax-highlight t "When non-nil, apply native `font-lock' highlighting in Overview." boolean)
  (omnidiff-syntax-highlight-max-bytes (* 512 1024) "Maximum source byte size eligible for Overview `font-lock' highlighting." natnum)
  (omnidiff-overview-context-lines 3 "Number of unchanged context lines kept around changed rows in Overview." natnum)
@@ -67,18 +67,16 @@
   (choice (const :tag "Use buffer tab-width" nil) (integer :tag "Columns"))))
 
 (omr--defvars-local
- omnidiff--command omnidiff--repo-dir omnidiff--label omnidiff--preset omnidiff--layout omnidiff--highlight-style
- (omnidiff--file-count 0) (omnidiff--last-sbs-width nil "Last body width used for `side-by-side'.")
+ omnidiff--command omnidiff--repo-dir omnidiff--label omnidiff--preset
+ (omnidiff--file-count 0)
  (omnidiff--reviewed-files nil "Hash table mapping reviewed paths to signatures."))
 (define-hash-table-test 'omnidiff-render--props-equal #'equal-including-properties #'sxhash-equal-including-properties)
 (defvar omnidiff-render--pixel-width-cache nil "Per-render `string-pixel-width' cache.")
-(defvar omnidiff-render--sbs-metrics-cache nil "Per-render SBS metrics cache.")
 (defvar omnidiff-render--hints-cache nil "Cached header-line hints `(KEY . ALIST)'.")
 
 (omr--defstructs
- (omnidiff-op-style gutter-face rail-sign-str cont-rail-str)
+ (omnidiff-op-style gutter-face rail-sign-str)
  (omnidiff-header-span start end fold-ov)
- (omnidiff-render--sbs-metrics (gutter-w 10 integer) (code-w 28 integer) center-px)
  (omnidiff-json-span (start 0 integer) (end 0 integer) (op 'update symbol))
  (omnidiff-json-line-cell (row 0 integer) (line 1 integer) (text "" string) (op 'context symbol) (moved nil boolean) (spans nil list) move-ref ref-line)
  (omnidiff-json-aligned-row left right (changed-p nil boolean))
@@ -93,12 +91,9 @@
   "Update the reviewed indicator overlay on the file header at HEADER-POS."
   (when-let* ((ov (and (integerp header-pos) (get-text-property header-pos 'omnidiff-review-ov))))
     (when (overlay-buffer ov) (overlay-put ov 'before-string (when reviewed-p (omr--p " ✓" 'omnidiff-stat-added))))))
-(defun omnidiff-render-effective-highlight-style ()
-  "Return the active highlight style for the current Overview buffer."
-  (or omnidiff--highlight-style omnidiff-overview-highlight-style))
 (defun omnidiff-render-call-with-batch-caches (fn)
-  "Invoke FN with shared SBS metrics and pixel-width caches bound."
-  (omr--with-caches t (funcall fn)))
+  "Invoke FN with a shared pixel-width cache for file and hunk headers."
+  (omr--with-width-cache t (funcall fn)))
 
 ;;; Shared formatting primitives, mouse maps & chrome
 
@@ -131,7 +126,7 @@
                     (cl-loop for (op gf sign) in '((insert omnidiff-lineno-added " + ") (delete omnidiff-lineno-removed " - ")
                                                    (update omnidiff-lineno-changed " ~ ") (move omnidiff-lineno-moved " > ") (context omnidiff-lineno "   "))
                              for rc = (omr--p (if (or mv (not (eq op 'context))) "┃" "│") (if (and mv (not (eq op 'move))) (list 'omnidiff-moved-indicator gf) gf))
-                             collect (make-omnidiff-op-style :gutter-face gf :rail-sign-str (concat rc (omr--p sign gf)) :cont-rail-str (concat rc (omr--p "   " gf))))))
+                             collect (make-omnidiff-op-style :gutter-face gf :rail-sign-str (concat rc (omr--p sign gf))))))
   "Static table of the 10 `(OP, MOVED-P)' `omnidiff-op-style' entries.")
 (defsubst omnidiff-render--op-style (op moved-p)
   "Return the static `omnidiff-op-style' for OP and MOVED-P."
@@ -145,7 +140,7 @@
   "Inspect the container member row clicked by mouse EVENT."
   (interactive "e") (omnidiff-r--mcall event #'omnidiff-jump-to-source))
 (defconst omnidiff-r--fold-map (define-keymap "<mouse-1>" #'omnidiff-render--mouse-toggle-fold))
-(defconst omnidiff-r--img-fold-map (define-keymap :parent omnidiff-image-header-map "<mouse-1>" #'omnidiff-render--mouse-toggle-fold))
+(defvar omnidiff-r--img-fold-map nil)
 (defconst omnidiff-r--ctr-row-map (define-keymap "<mouse-1>" #'omnidiff-render--mouse-container-jump))
 (defun omnidiff-render--truncate-path (path max-cols)
   "Truncate PATH (including `old → new' renames) to MAX-COLS columns."
@@ -169,16 +164,6 @@
   (omr--props (omr--hs hdr start) (omr--hs hdr end) 'omnidiff-hunk t 'omnidiff-line sline 'mouse-face 'highlight 'keymap omnidiff-r--fold-map
               'help-echo "Click or press TAB to fold/unfold hunk"
               'omnidiff-hunk-ov (omnidiff-r--ov body-start (point) 'omnidiff-hunk-ov t 'omnidiff-fold-ov (omr--hs hdr fold-ov) 'evaporate t)))
-(defun omnidiff-render--sbs-metrics (num-width)
-  "Compute side-by-side geometry for NUM-WIDTH digits in the current buffer."
-  (or (and omnidiff-render--sbs-metrics-cache (gethash num-width omnidiff-render--sbs-metrics-cache))
-      (let* ((win (omr--win)) (frame (if win (window-frame win) (selected-frame))) (gw (+ num-width 6))
-             (gui (display-graphic-p frame)) (cw (max 1 (frame-char-width frame)))
-             (lpx (when gui (omnidiff-render--string-pixel-width (omr--p (make-string gw ?\s) 'omnidiff-lineno))))
-             (dpx (when gui (omnidiff-render--string-pixel-width (omr--p " │ " 'omnidiff-lineno)))) (wpx (when (and gui win) (window-body-width win t)))
-             (code-w (if (and gui wpx) (/ (- wpx (* 2 lpx) dpx) (* 2 cw)) (/ (- (or (and win (window-body-width win)) 140) (* 2 gw) 3) 2)))
-             (m (make-omnidiff-render--sbs-metrics :gutter-w gw :code-w code-w :center-px (when gui (+ lpx (* (max 1 code-w) cw))))))
-        (when omnidiff-render--sbs-metrics-cache (puthash num-width m omnidiff-render--sbs-metrics-cache)) m)))
 
 ;;; JSON stats, fontification & render planning
 
@@ -355,26 +340,19 @@
     (cond ((and cached (consp ckey) (eq (car ckey) json-diff) (equal (cdr ckey) (cdr key))) cached) (cached-only nil)
           (t (let ((p (omnidiff-render--build-json-plan file json-diff))) (setf (omr--f file json-render-plan) p (omr--f file json-render-plan-key) key) p)))))
 
-;;; JSON text composition, wrapping & layout rendering
+;;; Unified JSON rows and token highlighting
 
-(defun omnidiff-r--cell-text (cell hstyle)
-  (pcase-let* (((cl-struct omnidiff-json-line-cell text op spans) cell)
-               (str (if (string-suffix-p "\r" text) (substring text 0 -1) (copy-sequence text))) (len (length str)) (lf (omr--lf op hstyle)))
-    (when (> len 0)
-      (cl-flet ((each-sp (fn) (dolist (sp spans) (let ((s (max 0 (min (omr--sp sp start) len))) (e (max 0 (min (omr--sp sp end) len))))
-                                                   (when (< s e) (funcall fn s e (omr--sp sp op)))))))
-        (cl-ecase hstyle
-          ((token subtle-line)
-           (when (and (eq hstyle 'subtle-line) (not (eq lf 'default))) (add-face-text-property 0 len lf t str))
-           (each-sp (lambda (s e sop) (add-face-text-property s e (omnidiff-theme-token-face sop) nil str))))
-          (traditional
-           (unless (eq lf 'default) (put-text-property 0 len 'face lf str))
-           (unless (and (memq op '(insert delete move)) spans (null (cdr spans)) (eq (omr--sp (car spans) op) op) (= (omr--sp (car spans) start) 0)
-                        (>= (omr--sp (car spans) end) (omnidiff-engine-line-byte-to-char str (omnidiff-engine-paint-row-byte-len str))))
-             (each-sp (lambda (s e sop)
-                        (when-let* ((rf (cdr (assq sop '((insert . omnidiff-added-refine) (delete . omnidiff-removed-refine)
-                                                         (update . omnidiff-changed-refine) (move . omnidiff-token-move))))))
-                          (put-text-property s e 'face rf str)))))))))
+(defun omnidiff-r--cell-text (cell)
+  "Decorate changed spans on a copy of CELL's fontified source text."
+  (pcase-let* (((cl-struct omnidiff-json-line-cell text spans) cell)
+               (str (if (string-suffix-p "\r" text) (substring text 0 -1) (copy-sequence text)))
+               (len (length str)))
+    ;; Higher-priority spans come last.  Apply them over the syntax faces
+    ;; before tab expansion shifts the source offsets.
+    (dolist (sp spans)
+      (let ((start (max 0 (omr--sp sp start))) (end (min len (omr--sp sp end))))
+        (when (< start end)
+          (add-face-text-property start end (omnidiff-theme-dual-token-face (omr--sp sp op)) nil str))))
     (if (not (string-search "\t" str)) str
       (let ((tw (or (and (integerp omnidiff-overview-tab-width) (> omnidiff-overview-tab-width 0) omnidiff-overview-tab-width)
                     (and (integerp tab-width) (> tab-width 0) tab-width) 4)) (pos 0) (col 0) parts)
@@ -385,99 +363,56 @@
                 (push sp parts) (setq col (+ c n) pos (1+ tab)))
             (push (substring str pos) parts) (setq pos len)))
         (apply #'concat (nreverse parts))))))
-(defun omnidiff-r--code (str lf &optional move-ref col-w align-px)
-  (let* ((sfx (if move-ref (concat "  " move-ref) "")) (sw (if move-ref (omnidiff-r--dw sfx) 0))
-         (mf (when move-ref (if (eq lf 'default) 'omnidiff-moved-indicator (list 'omnidiff-moved-indicator lf))))
-         (avail (when col-w (if (and move-ref (> col-w (+ sw 4))) (- col-w sw) col-w)))
-         (str-w (when (or avail (and col-w (not align-px))) (omnidiff-r--dw str))) (trunc (and avail (> str-w avail)))
-         (show (if trunc (truncate-string-to-width str avail nil nil "…") str)) (show-w (if trunc (omnidiff-r--dw show) str-w)))
-    (insert show)
-    (cond (align-px (if (and move-ref col-w (>= (- col-w show-w) sw))
-                        (let* ((ss (omr--p sfx mf)) (pre (max 0 (- align-px (omnidiff-render--string-pixel-width ss)))))
-                          (insert (omr--al `(,pre) lf) ss (omr--al `(,align-px) lf)))
-                      (insert (omr--al `(,align-px) lf))))
-          (col-w (let* ((want (and move-ref (>= (- col-w show-w) sw))) (pad (max 0 (- col-w show-w (if want sw 0)))))
-                   (when (> pad 0) (insert (if (eq lf 'default) (make-string pad ?\s) (omr--p (make-string pad ?\s) lf)))) (when want (insert (omr--p sfx mf)))))
-          (move-ref (insert (omr--p sfx mf))))))
 (defun omnidiff-r--rprops (o n)
   (nconc (list 'omnidiff-line (or n o) 'omnidiff-side (cond ((and o n) 'both) (n 'after) (o 'before))) (when o (list 'omnidiff-old-line o)) (when n (list 'omnidiff-new-line n))))
-(defun omnidiff-r--wrap (s width mref)
-  (let* ((w (max 1 width)) (sw (if mref (+ 2 (omnidiff-r--dw mref)) 0)))
-    (if (<= (+ (omnidiff-r--dw s) sw) w) (list (cons s mref))
-      (let* ((len (length s)) (asc (and (= len (string-bytes s)) (not (string-search "\t" s)))) (pos 0) segs)
-        (if (= len 0) (push (cons "" 0) segs)
-          (while (< pos len)
-            (let ((s0 pos) (gw 0))
-              (if asc (setq pos (min len (+ pos w)) gw (- pos s0))
-                (while (and (< pos len) (or (= pos s0) (<= (+ gw (char-width (aref s pos))) w))) (cl-incf gw (char-width (aref s pos))) (cl-incf pos)))
-              (push (cons (substring s s0 pos) gw) segs))))
-        (let* ((segs (nreverse segs)) (res (mapcar (lambda (x) (cons (car x) nil)) segs)))
-          (when mref (cond ((<= (+ (cdar segs) sw) w) (setcdr (car res) mref))
-                           ((<= (+ (cdr (car (last segs))) sw) w) (setcdr (car (last res)) mref)) (t (nconc res (list (cons "" mref)))))) res)))))
-(defun omnidiff-r--hunk (hunk status num-width layout hstyle idx total)
-  (pcase-let* ((metrics (when (eq layout 'side-by-side) (omnidiff-render--sbs-metrics num-width)))
-               (eff (if (and metrics (< (omr--sm metrics code-w) 20)) 'stacked layout))
-               ((cl-struct omnidiff-json-overview-hunk start-line end-line added removed updated moved gap-text scope rows) hunk)
-               (rstr (cond ((and start-line end-line (/= start-line end-line)) (format "L%d-%d" start-line end-line)) (start-line (format "L%d" start-line)) (t "hunk")))
-               (hdr (omnidiff-r--hunk-hdr rstr added removed updated moved gap-text scope idx total)) (body-start (point)))
-    (cl-flet ((ins-line (c gstr gop oln nln)
-                (let* ((st (omnidiff-render--op-style gop (omr--c c moved))) (lf (omr--lf (omr--c c op) hstyle)) (p0 (point)))
-                  (insert (omr--p gstr (omr--os st gutter-face)) (omr--os st rail-sign-str))
-                  (omnidiff-r--code (omnidiff-r--cell-text c hstyle) lf (omr--c c move-ref))
-                  (insert (omr--nl lf)) (add-text-properties p0 (point) (omnidiff-r--rprops oln nln)))))
-      (cl-ecase eff
-        (unified
-         (let ((of (format " %%%dd" num-width)) (nf (format " %%%dd " num-width)) (ob (make-string (1+ num-width) ?\s)) (nb (make-string (+ num-width 2) ?\s)) pb pa)
-           (cl-labels ((emit (c o n gop) (ins-line c (concat (if o (format of o) ob) (if n (format nf n) nb)) gop o n))
-                       (flush () (dolist (e (nreverse pb)) (emit (car e) (omr--c (car e) line) nil (cdr e)))
-                              (dolist (e (nreverse pa)) (emit (car e) nil (omr--c (car e) line) (cdr e))) (setq pb nil pa nil)))
-             (dolist (row rows)
-               (pcase-let (((cl-struct omnidiff-json-aligned-row left right changed-p) row))
-                 (if (and left right (not changed-p)) (progn (flush) (emit right (omr--c left line) (omr--c right line) 'context))
-                   (when left (let ((op (omr--c left op))) (push (cons left (if (eq op 'context) (if right 'update 'delete) op)) pb)))
-                   (when right (let ((op (omr--c right op))) (push (cons right (if (eq op 'context) (if left 'update 'insert) op)) pa))))))
-             (flush))))
-        (stacked
-         (let ((fmt (format " %%%dd " num-width)) (pad (make-string (+ num-width 6) ?\s))
-               (bef (delq nil (mapcar #'omnidiff-json-aligned-row-left rows))) (aft (delq nil (mapcar #'omnidiff-json-aligned-row-right rows))))
-           (cl-flet ((eside (cells side lbl face show)
-                       (when cells (when show (omnidiff-r--ins pad 'omnidiff-side-bar lbl face "\n" 'omnidiff-side-bar))
-                             (dolist (c cells) (let ((ln (omr--c c line)))
-                                                 (ins-line c (format fmt ln) (omr--c c op) (when (eq side 'before) ln) (when (eq side 'after) ln)))))))
-             (eside bef 'before " BEFORE " 'omnidiff-side-before (or aft (not (eq status 'deleted))))
-             (eside aft 'after " AFTER  " 'omnidiff-side-after (or bef (not (eq status 'added)))))))
-        (side-by-side
-         (pcase-let* (((cl-struct omnidiff-render--sbs-metrics gutter-w code-w center-px) metrics)
-                      (fmt (format " %%%dd " num-width)) (blk (make-string (+ num-width 2) ?\s)) (epfx (omr--p (concat blk "│   ") 'omnidiff-lineno))
-                      (eleft (concat epfx (if center-px (omr--al `(,center-px) 'default) (omr--p (make-string code-w ?\s) 'default))))
-                      (div (omr--p " │ " 'omnidiff-lineno)) (cpad (make-string gutter-w ?\s)))
-           (omnidiff-r--ins cpad 'omnidiff-side-bar " BEFORE " 'omnidiff-side-before
-                            (if center-px (omr--al `(,center-px) 'omnidiff-side-bar) (omr--p (make-string (max 1 (- code-w 8)) ?\s) 'omnidiff-side-bar)) nil
-                            " │ " 'omnidiff-side-bar cpad 'omnidiff-side-bar " AFTER  " 'omnidiff-side-after "\n" 'omnidiff-side-bar)
-           (cl-flet ((prep (c) (when c (let ((op (omr--c c op)))
-                                         (list (omnidiff-render--op-style op (omr--c c moved)) (omr--lf op hstyle) (omr--c c line)
-                                               (omnidiff-r--wrap (omnidiff-r--cell-text c hstyle) code-w (omr--c c move-ref))))))
-                     (ins-g (st ln f) (insert (omr--p (if f (format fmt ln) blk) (omr--os st gutter-face)) (if f (omr--os st rail-sign-str) (omr--os st cont-rail-str)))))
-             (dolist (row rows)
-               (pcase-let* ((`(,lst ,llf ,lln ,lsegs) (prep (omr--ar row left))) (`(,rst ,rlf ,rln ,rsegs) (prep (omr--ar row right))) (f t))
-                 (while (or lsegs rsegs)
-                   (let ((ls (point)) (lseg (pop lsegs)) (rseg (pop rsegs)) ds de le)
-                     (if (null lseg) (insert eleft) (ins-g lst lln f) (omnidiff-r--code (car lseg) llf (cdr lseg) code-w center-px))
-                     (setq ds (point)) (insert div) (setq de (point))
-                     (if (null rseg) (insert epfx "\n") (ins-g rst rln f) (omnidiff-r--code (car rseg) rlf (cdr rseg)) (insert (omr--nl rlf)))
-                     (setq le (point) f nil)
-                     (when (or rln lln) (add-text-properties ls le (omnidiff-r--rprops lln rln)))
-                     (when lln (omr--props ls ds 'omnidiff-line lln 'omnidiff-side 'before))
-                     (when rln (omr--props de le 'omnidiff-line rln 'omnidiff-side 'after))))))))))
-      (omnidiff-r--end-hunk hdr body-start start-line))))
+(defun omnidiff-r--hunk (hunk num-width idx total)
+  "Insert unified HUNK, number IDX of TOTAL, with NUM-WIDTH digit gutters."
+  (pcase-let* (((cl-struct omnidiff-json-overview-hunk start-line end-line added removed updated moved gap-text scope rows) hunk)
+               (rstr (cond ((and start-line end-line (/= start-line end-line)) (format "L%d-%d" start-line end-line))
+                           (start-line (format "L%d" start-line)) (t "hunk")))
+               (hdr (omnidiff-r--hunk-hdr rstr added removed updated moved gap-text scope idx total))
+               (body-start (point))
+               (old-fmt (format " %%%dd" num-width)) (new-fmt (format " %%%dd " num-width))
+               (old-blank (make-string (1+ num-width) ?\s)) (new-blank (make-string (+ num-width 2) ?\s))
+               (pending nil))
+    (cl-labels
+        ((emit (cell old new fallback)
+           (let* ((beg (point))
+                  (op (omr--c cell op))
+                  (style (omnidiff-render--op-style (if (eq op 'context) fallback op) (omr--c cell moved)))
+                  (nums (concat (if old (format old-fmt old) old-blank)
+                                (if new (format new-fmt new) new-blank))))
+             (insert (omr--p nums (omr--os style gutter-face)) (omr--os style rail-sign-str)
+                     (omnidiff-r--cell-text cell))
+             (when-let* ((ref (omr--c cell move-ref)))
+               (insert (omr--p (concat "  " ref) 'omnidiff-moved-indicator)))
+             (insert "\n")
+             (add-text-properties beg (point) (omnidiff-r--rprops old new))))
+         (flush ()
+           ;; Each run of edits shows all old lines, then all new lines.
+           (setq pending (nreverse pending))
+           (dolist (row pending)
+             (when-let* ((left (omr--ar row left)))
+               (emit left (omr--c left line) nil (if (omr--ar row right) 'update 'delete))))
+           (dolist (row pending)
+             (when-let* ((right (omr--ar row right)))
+               (emit right nil (omr--c right line) (if (omr--ar row left) 'update 'insert))))
+           (setq pending nil)))
+      (dolist (row rows)
+        (pcase-let (((cl-struct omnidiff-json-aligned-row left right changed-p) row))
+          (if (and left right (not changed-p))
+              (progn (flush) (emit right (omr--c left line) (omr--c right line) 'context))
+            (push row pending))))
+      (flush))
+    (omnidiff-r--end-hunk hdr body-start start-line)))
 (defun omnidiff-r--body (file num-width &optional json-plan hunk-offset)
-  (pcase-let* (((cl-struct omnidiff-file status old-mode new-mode json-diff note) file)
+  (pcase-let* (((cl-struct omnidiff-file old-mode new-mode json-diff note) file)
                (mchg (omr--mode-chg-p file)) (bin (omnidiff-engine-file-binary-p file)) (slbl (omnidiff-engine-summary-label (omnidiff-engine-file-summary file)))
                (plan (or json-plan (and json-diff (not (omr--no-hunks-p json-diff bin)) (omnidiff-r--plan file json-diff))))
                (hunks (and plan (omr--pl plan hunks))) (off (or hunk-offset 0))
                (nw (max num-width (if plan (length (number-to-string (max 1 (omr--pl plan max-line)))) 0))))
-    (cond (hunks (let ((tot (+ off (length hunks))) (idx off) (layout (omr--layout)) (hstyle (omnidiff-render-effective-highlight-style)))
-                   (dolist (h hunks) (omnidiff-r--hunk h status nw layout hstyle (cl-incf idx) tot))))
+    (cond (hunks (let ((tot (+ off (length hunks))) (idx off))
+                   (dolist (h hunks) (omnidiff-r--hunk h nw (cl-incf idx) tot))))
           ((or note mchg bin (and json-diff slbl))
            (let ((msg (cond ((and mchg (or (null note) (string= note "No changes - files are identical"))) (format "Mode changed: %s → %s" old-mode new-mode))
                             (note note) (bin "Binary files differ") (slbl (concat (upcase (substring slbl 0 1)) (substring slbl 1))) (t "No changes"))) (ns (point)))
@@ -554,7 +489,7 @@
                                (when (and det (not (string-empty-p det))) (concat "  · " det)) 'omnidiff-commit-meta "\n" nil)
               (omr--props rs (point) 'omnidiff-container-file file 'omnidiff-container-member m 'mouse-face 'highlight
                           'help-echo "Click or press RET to inspect member" 'keymap omnidiff-r--ctr-row-map)))))
-      (omnidiff-r--ins "  " nil "RET inspect member · T open in omnidiff TUI" 'omnidiff-commit-meta "\n" nil)
+      (omnidiff-r--ins "  " nil "RET inspect member" 'omnidiff-commit-meta "\n" nil)
       (omnidiff-r--end-hunk hdr bs nil))))
 (defun omnidiff-render-trivial-summary-p (summary)
   "Return non-nil if SUMMARY should auto-fold."
@@ -586,7 +521,7 @@
                                                    (renamed " REN " . omnidiff-file-status-renamed)))))) (omr--p (car b) (cdr b))))
          (title (if (eq status 'renamed) (format "%s → %s" (omnidiff-r--dp path) (omnidiff-r--dp target)) (omnidiff-r--dp path)))
          (stats (string-join
-                 (delq nil (append (list badge) (omnidiff-image-header-stats file)
+                 (delq nil (append (list badge) (and pic (omnidiff-image-header-stats file))
                                    (omnidiff-r--stats add rem upd mov '(omnidiff-stat-added omnidiff-stat-removed omnidiff-stat-changed omnidiff-stat-moved))
                                    (list (when (omr--mode-chg-p file) (omr--p (format "%s→%s" (omr--f file old-mode) (omr--f file new-mode)) 'omnidiff-stat-index))
                                          (when (integerp idx) (omr--p (format (format "[%%%dd/%%d]" (length (number-to-string (max 1 total)))) idx total) 'omnidiff-stat-index)))))
@@ -644,24 +579,28 @@
          (key (list (omnidiff-theme-revision) (selected-frame) (display-graphic-p) (frame-char-width) (face-font 'omnidiff-header-line)))
          (tbl (if (equal (car omnidiff-render--hints-cache) key) (cdr omnidiff-render--hints-cache) (cdr (setq omnidiff-render--hints-cache (cons key nil))))))
     (or (cdr (assq ctx tbl))
-        (let* ((hints (omr--p (pcase ctx ('image "1-6 mode · b flip · h/l adj · ? help · q ") ('container "RET inspect · T tui · TAB · ? help · q ")
-                                     ('standalone "n/p · TAB · v · c · ? help · q ") (_ "RET/d dual · TAB · R review · v · ? help · q ")) 'omnidiff-header-line))
+        (let* ((hints (omr--p (pcase ctx
+                                ('image "1-3 mode · RET open · ? help · q ")
+                                ('container "RET inspect · TAB fold · ? help · q ")
+                                ('standalone "n/p · TAB fold · w wrap · ? help · q ")
+                                (_ "RET/d dual · TAB · R review · ? help · q "))
+                              'omnidiff-header-line))
                (entry (cons hints (omnidiff-render--right-align-px hints 8))))
           (setcdr omnidiff-render--hints-cache (cons (cons ctx entry) tbl)) entry))))
 (defun omnidiff-render-header-line ()
   "Build the fixed header-line with sticky current-file orientation."
-  (let* ((mtag (format "%s · %s" (omr--layout) (or omnidiff--preset (and (boundp 'omnidiff-default-preset) omnidiff-default-preset) 'minimal)))
+  (let* ((preset (or omnidiff--preset (and (boundp 'omnidiff-default-preset) omnidiff-default-preset) 'minimal))
          (vs (omnidiff-render-visible-pos (window-start))) (th (omnidiff-render-file-header-pos-at vs))
          (flbl (and th (< th vs) (get-text-property th 'omnidiff-file-label)))
          (hp (omnidiff-render--header-hints
-              (cond ((omnidiff-image-card-ov-at) 'image)
+              (cond ((and (featurep 'omnidiff-image) (omnidiff-image-card-ov-at)) 'image)
                     ((or (get-text-property (point) 'omnidiff-container-member) (get-text-property (point) 'omnidiff-container-file)) 'container)
                     ((null omnidiff--command) 'standalone) (t 'default))))
          (hints (car hp)) (hpx (cdr hp)) (win (selected-window)) (wcols (if (window-live-p win) (window-body-width win) 120))
          (hw (omnidiff-r--dw hints)) (show-h (>= wcols (+ hw 36))) (rc (omnidiff-render-reviewed-count))
          (rstr (if (and (> omnidiff--file-count 0) (> rc 0)) (format "  ·  reviewed %d/%d" rc omnidiff--file-count) ""))
-         (tail (if flbl (format "  ·  %s%s  ·  [%s]" (or omnidiff--label "diff") rstr mtag)
-                 (format "  %s  ·  %d %s%s  ·  [%s]" (or omnidiff--label "diff") omnidiff--file-count (if (= omnidiff--file-count 1) "file" "files") rstr mtag))))
+         (tail (if flbl (format "  ·  %s%s  ·  [%s]" (or omnidiff--label "diff") rstr preset)
+                 (format "  %s  ·  %d %s%s  ·  [%s]" (or omnidiff--label "diff") omnidiff--file-count (if (= omnidiff--file-count 1) "file" "files") rstr preset))))
     (concat (omr--p " OMNIDIFF " 'omnidiff-header-badge)
             (when flbl (concat (omr--p "  " 'omnidiff-header-line)
                                (omr--p (omnidiff-render--truncate-path flbl (max 16 (- wcols 14 (if show-h (+ hw 2) 0) (omnidiff-r--dw tail)))) 'omnidiff-header-file)))
@@ -673,13 +612,19 @@
          (total (cl-count-if (lambda (f) (not (string-empty-p (or (omr--f f target-path) "")))) files)) (old-size (- (point-max) (point-min))))
     (omr--mutate nil nil (point-min) (point-max) (point-max) old-size
       (remove-overlays (point-min) (point-max) 'omnidiff-ov t) (erase-buffer)
-      (omnidiff-image-begin-render) (omnidiff-image-prefetch-blobs files omnidiff--repo-dir)
+      (when (cl-some #'omnidiff-image-file-picture files)
+        (require 'omnidiff-image)
+        (unless omnidiff-r--img-fold-map
+          (setq omnidiff-r--img-fold-map
+                (define-keymap :parent omnidiff-image-header-map "<mouse-1>" #'omnidiff-render--mouse-toggle-fold)))
+        (add-hook 'window-size-change-functions #'omnidiff-image-on-window-resize nil t)
+        (omnidiff-image-begin-render)
+        (omnidiff-image-prefetch-blobs files omnidiff--repo-dir))
       (setq omnidiff--file-count total) (omnidiff-r--pre preamble)
       (if (null files) (when (or (null preamble) (string-blank-p preamble)) (insert (omr--p "\n  No changes to display.\n" 'omnidiff-commit-meta)))
         (let ((idx 0)) (dolist (file files) (let ((e (string-empty-p (or (omr--f file target-path) ""))))
                                               (unless e (cl-incf idx)) (omnidiff-r--file file (unless e idx) total folded-files))))))
     (setq-local header-line-format '(:eval (omnidiff-render-header-line)))
-    (setq omnidiff--last-sbs-width (when (eq (omr--layout) 'side-by-side) (when-let* ((w (get-buffer-window (current-buffer) t))) (window-body-width w))))
     (goto-char (point-min))))
 
 (provide 'omnidiff-render)

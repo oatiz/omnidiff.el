@@ -11,9 +11,9 @@
 
 ;;; Commentary:
 
-;; Focused ERT suite for `omnidiff-render.el': Overview layouts (`unified',
-;; `side-by-side', `stacked'), highlight styles, folding, lazy JSON render
-;; plans, TTY alignment, header hints, container cards, and stats.
+;; Focused ERT suite for `omnidiff-render.el': unified rows, syntax and token
+;; faces, folding, lazy JSON render plans, TTY alignment, header hints,
+;; container cards, and stats.
 
 ;;; Code:
 
@@ -40,12 +40,12 @@
         (setq pos next)))
     seen))
 
-;;; Migrated Overview rendering, layout, folding, and navigation tests
+;;; Overview rendering, folding, and navigation
 
-(ert-deftest omnidiff-render-test/stacked-hunks-headers-and-folding ()
-  "Stacked layout renders spacers, structured hunk headers, and clean folding."
+(ert-deftest omnidiff-render-test/hunks-headers-and-folding ()
+  "Overview renders spacers, structured hunk headers, and clean folding."
   (omnidiff-test--with-buffer-cleanup
-    (let* ((buf (generate-new-buffer " *omnidiff-stacked-test*"))
+    (let* ((buf (generate-new-buffer " *omnidiff-hunks-test*"))
            (pre (mapconcat (lambda (i) (format "same-%d" i)) (number-sequence 1 10) "\n"))
            (mid (mapconcat (lambda (i) (format "mid-%d" i)) (number-sequence 1 10) "\n"))
            (b-src (concat pre "\nold-line\n" mid "\nold-upd\n"))
@@ -60,7 +60,6 @@
       (with-current-buffer buf
         (omnidiff-mode)
         (should (eq buffer-undo-list t))
-        (setq omnidiff--layout 'stacked)
         (omnidiff-render-buffer diff)
         (should-not (buffer-modified-p))
         (goto-char (point-min))
@@ -143,10 +142,8 @@
         (should (string-search "b.el" (buffer-substring-no-properties
                                        (line-beginning-position) (line-end-position))))))))
 
-(ert-deftest omnidiff-render-test/unified-and-sbs-layouts ()
-  "Unified and side-by-side layouts render refine faces, headers, and CJK alignment."
-  (should (eq omnidiff-default-layout 'unified))
-  (should (eq (keymap-lookup omnidiff-mode-map "v") #'omnidiff-cycle-layout))
+(ert-deftest omnidiff-render-test/unified-context-and-scope ()
+  "Render shared CJK context once, with hunk scope, token marks and preset."
   (omnidiff-test--with-buffer-cleanup
     (let* ((pad (mapconcat (lambda (i) (format "// pad %d" i)) (number-sequence 1 11) "\n"))
            (b-src (concat "fn long_fn() {\n" pad "\n;; 中文上下文\n\nlet v = 15;\nend_fn();\n"))
@@ -158,12 +155,9 @@
                :after-hunks (list (omnidiff-test--make-hunk 'update 14 8 14 12 nil 0)
                                   (omnidiff-test--make-hunk 'insert 15 0 15 28 nil 0))))
            (diff (omnidiff-test--make-diff f))
-           (buf (generate-new-buffer " *omnidiff-layouts-test*")))
+           (buf (generate-new-buffer " *omnidiff-context-test*")))
       (with-current-buffer buf
         (omnidiff-mode)
-        ;; Unified layout.
-        (setq omnidiff--layout 'unified
-              omnidiff--highlight-style 'traditional)
         (omnidiff-render-buffer diff)
         (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
           (should (string-search "▼ L12-17" txt))
@@ -178,40 +172,13 @@
           (should (string-search "let extra = 99; // cont-part" txt)))
         (goto-char (point-min))
         (search-forward "1500")
-        (let ((fc (get-text-property (1- (point)) 'face)))
-          (should (or (eq fc 'omnidiff-changed-refine)
-                      (and (listp fc) (memq 'omnidiff-changed-refine fc)))))
-        ;; Header line reflects file count, layout, and default minimal preset.
-        (let ((omnidiff-default-preset 'minimal))
-          (let ((hl (substring-no-properties (omnidiff-render-header-line))))
-            (should (string-search "OMNIDIFF" hl))
-            (should (string-search "1 file" hl))
-            (should (string-search "unified · minimal" hl))))
-        ;; Side-by-side layout.
-        (setq omnidiff--layout 'side-by-side)
-        (omnidiff-render-buffer diff)
-        (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
-          (should (string-search " BEFORE " txt))
-          (should (string-search " AFTER " txt))
-          (should (string-search "let v = 15;" txt))
-          (should (string-search "let v = 1500;" txt)))
-        (goto-char (point-min))
-        (search-forward " BEFORE ")
-        (search-forward " │ " (line-end-position))
-        (should (eq (get-text-property (1- (point)) 'face) 'omnidiff-side-bar))
-        ;; CJK row and ASCII row align their center `│' divider identically.
-        (goto-char (point-min))
-        (search-forward ";; 中文上下文")
-        (let ((cjk-bar (save-excursion
-                         (search-forward " │ " (line-end-position))
-                         (string-width (buffer-substring-no-properties
-                                        (line-beginning-position) (match-beginning 0))))))
-          (search-forward "let v = 15;")
-          (let ((ascii-bar (save-excursion
-                             (search-forward " │ " (line-end-position))
-                             (string-width (buffer-substring-no-properties
-                                            (line-beginning-position) (match-beginning 0))))))
-            (should (= cjk-bar ascii-bar))))))))
+        (should (memq (omnidiff-theme-dual-token-face 'update)
+                      (omnidiff-render-test--faces-at (1- (point)))))
+        (let* ((omnidiff-default-preset 'minimal)
+               (hl (substring-no-properties (omnidiff-render-header-line))))
+          (should (string-search "OMNIDIFF" hl))
+          (should (string-search "1 file" hl))
+          (should (string-search "[minimal]" hl)))))))
 
 (ert-deftest omnidiff-render-test/jump-to-source ()
   "RET jumps to the target source file and line in another window."
@@ -262,62 +229,37 @@
           (should (equal (get-text-property (point-min) 'omnidiff-file) "dir/a\nb.el"))
           (should (= (omnidiff-render-file-header-pos-at (+ (point-min) 8)) (point-min))))))))
 
-(ert-deftest omnidiff-render-test/sbs-width-budget-and-narrow-fallback ()
-  "SBS wraps losslessly within frame width and falls back to stacked when narrow."
-  (omnidiff-test--with-buffer-cleanup
-    (let ((buf (generate-new-buffer " *omnidiff-sbs-width-test*"))
-          (orig-width (frame-width (selected-frame))))
-      (unwind-protect
-          (with-current-buffer buf
-            (omnidiff-mode)
-            (set-frame-width (selected-frame) 80)
-            (should (= (omnidiff-render--sbs-metrics-code-w (omnidiff-render--sbs-metrics 4)) 28))
-            (set-frame-width (selected-frame) 68)
-            (should (= (omnidiff-render--sbs-metrics-code-w (omnidiff-render--sbs-metrics 4)) 22))
-            (set-frame-width (selected-frame) 60)
-            (should (= (omnidiff-render--sbs-metrics-code-w (omnidiff-render--sbs-metrics 4)) 18))
-            ;; End-to-end check against real `omnidiff' CLI.
-            (when-let* ((bin (executable-find omnidiff-executable)))
-              (omnidiff-test--with-temp-dir dir
-                (let* ((fa (expand-file-name "a.rs" dir))
-                       (fb (expand-file-name "b.rs" dir))
-                       (long-a "fn demo() { let x = \"0123456789abcdefghijklmnopqrstuvwxyz\"; }")
-                       (long-b "fn demo() { let y = \"0123456789abcdefghijklmnopqrstuvwxyz\"; }"))
-                  (with-temp-file fa (insert long-a "\n"))
-                  (with-temp-file fb (insert long-b "\n"))
-                  (let* ((jd (omnidiff-engine-run-pair fa fb 'default bin))
-                         (diff (omnidiff-test--make-diff
-                                (omnidiff-git-file-from-json "a.rs" fa fb "a.rs" jd))))
-                    ;; At 80 and 68 cols: dynamic Elisp SBS wrapping loses zero characters.
-                    (dolist (frame-w '(80 68))
-                      (set-frame-width (selected-frame) frame-w)
-                      (setq omnidiff--layout 'side-by-side)
-                      (omnidiff-render-buffer diff)
-                      (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
-                        (should (string-search " BEFORE " txt))
-                        (should (string-search " AFTER " txt))
-                        (should-not (string-search "…" txt))
-                        (let (left-parts right-parts)
-                          (dolist (row (split-string txt "\n"))
-                            (when (string-match
-                                   "\\`[0-9 ]+┃ [~ ] \\(.*?\\) │ [0-9 ]+┃ [~ ] \\(.*\\)\\'"
-                                   row)
-                              (push (string-trim-right (match-string 1 row) " +") left-parts)
-                              (push (string-trim-right (match-string 2 row) " +") right-parts)))
-                          (should (>= (length left-parts) 2))
-                          (should (equal (apply #'concat (nreverse left-parts)) long-a))
-                          (should (equal (apply #'concat (nreverse right-parts)) long-b)))))
-                    ;; At 60 cols (code-w 18 < 20): auto-falls back to stacked without CLI.
-                    (set-frame-width (selected-frame) 60)
-                    (setq omnidiff--layout 'side-by-side)
-                    (omnidiff-render-buffer diff)
-                    (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
-                      (should (string-search " BEFORE \n" txt))
-                      (should (string-search " AFTER  \n" txt))
-                      (should-not (string-search "…" txt))
-                      (should (string-search long-a txt))
-                      (should (string-search long-b txt))))))))
-        (set-frame-width (selected-frame) orig-width)))))
+(ert-deftest omnidiff-render-test/wrap-keeps-complete-source-lines ()
+  "Soft wrapping a CLI diff leaves the long source rows and point intact."
+  (skip-unless (executable-find omnidiff-executable))
+  (omnidiff-test--with-temp-dir dir
+    (let* ((fa (expand-file-name "a.rs" dir))
+           (fb (expand-file-name "b.rs" dir))
+           (tail (concat "\"" (make-string 120 ?a) "中文\"; }"))
+           (long-a (concat "fn demo() { let x = " tail))
+           (long-b (concat "fn demo() { let y = " tail)))
+      (with-temp-file fa (insert long-a "\n"))
+      (with-temp-file fb (insert long-b "\n"))
+      (with-temp-buffer
+        (omnidiff-mode)
+        (should (eq (keymap-lookup omnidiff-mode-map "w") #'omnidiff-toggle-wrap))
+        (omnidiff-render-buffer
+         (omnidiff-test--make-diff
+          (omnidiff-git-file-from-json "a.rs" fa fb "a.rs"
+                                       (omnidiff-engine-run-pair fa fb 'default))))
+        (should truncate-lines)
+        (search-forward long-a)
+        (should (eq (get-text-property (match-beginning 0) 'omnidiff-side) 'before))
+        (search-forward long-b)
+        (should (eq (get-text-property (match-beginning 0) 'omnidiff-side) 'after))
+        (let ((text (buffer-string)) (pos (point)))
+          (omnidiff-toggle-wrap)
+          (should-not truncate-lines)
+          (should (= (point) pos))
+          (should (equal-including-properties text (buffer-string)))
+          (omnidiff-toggle-wrap)
+          (should truncate-lines)
+          (should (equal-including-properties text (buffer-string))))))))
 
 (ert-deftest omnidiff-render-test/file-header-pos-inside-folded-body ()
   "Enclosing file header lookup resolves folded body positions to their own file."
@@ -364,16 +306,20 @@
                                       (omnidiff-test--make-hunk 'update 4 1 4 4))))))
       (with-current-buffer buf
         (omnidiff-mode)
-        (setq omnidiff--layout 'unified
-              omnidiff--highlight-style 'traditional)
         (omnidiff-render-buffer diff)
         (goto-char (point-min))
         (search-forward "┃")
         (let ((rail-face (get-text-property (match-beginning 0) 'face)))
           (should (equal rail-face '(omnidiff-moved-indicator omnidiff-lineno-changed))))
+        (search-forward "(foo)")
+        (let ((start (match-beginning 0)))
+          (should (memq (omnidiff-theme-dual-token-face 'move)
+                        (omnidiff-render-test--faces-at start)))
+          (should (eq (car (omnidiff-render-test--faces-at (1+ start)))
+                      (omnidiff-theme-dual-token-face 'update))))
         (search-forward "→ L5")
         (let ((ref-face (get-text-property (match-beginning 0) 'face)))
-          (should (equal ref-face '(omnidiff-moved-indicator omnidiff-changed))))
+          (should (eq ref-face 'omnidiff-moved-indicator)))
         (should (eq (face-attribute 'omnidiff-moved-indicator :inherit nil) 'unspecified))
         (should (eq (face-attribute 'omnidiff-moved-indicator :background nil) 'unspecified))
         (should (eq (face-attribute 'omnidiff-moved-indicator :slant nil) 'unspecified))))))
@@ -397,8 +343,8 @@
         (should-not (eq img-second img-first))
         (should (eq (omnidiff-render--header-hints 'default) def-second))))))
 
-(ert-deftest omnidiff-render-test/cached-layout-switching-cjk-wrap-and-hooks ()
-  "Cached diff cycles 3 layouts in memory, wraps CJK+spans, and keeps overlays/hooks."
+(ert-deftest omnidiff-render-test/cached-render-cjk-spans-and-hooks ()
+  "Rendering again reuses the plan and preserves CJK spans, overlays and hooks."
   (omnidiff-test--with-buffer-cleanup
     (let* ((b-src "fn demo() {\nlet msg = \"旧中文内容\";\n}\n")
            (a-src (concat "fn demo() {\nlet msg = \"新中文跨行高亮内容测试\";\n"
@@ -416,70 +362,46 @@
                       (string-bytes
                        "    let partial_refine_long_line_0123456789_continued_part;")))))
            (diff (omnidiff-test--make-diff f))
-           (buf (generate-new-buffer " *omnidiff-p2-cache-test*"))
-           (orig-width (frame-width (selected-frame))))
-      (unwind-protect
-          (with-current-buffer buf
-            (omnidiff-mode)
-            (set-frame-width (selected-frame) 80)
-            (setq omnidiff--diff diff
-                  omnidiff--layout 'unified
-                  omnidiff--highlight-style 'traditional)
-            (let ((before-calls 0)
-                  (after-calls nil)
-                  (ext-ov nil))
-              (add-hook 'before-change-functions
-                        (lambda (_s _e) (setq before-calls (1+ before-calls)))
-                        nil t)
-              (add-hook 'after-change-functions
-                        (lambda (s e old-len) (push (list s e old-len) after-calls))
-                        nil t)
-              (omnidiff-render-buffer diff)
-              (should (= before-calls 1))
-              (should (= (length after-calls) 1))
-              (setq ext-ov (make-overlay (point-min) (point-min) buf))
-              (overlay-put ext-ov 'external-marker t)
-              ;; Cycle unified -> side-by-side in memory (0 subprocesses).
-              (goto-char (point-min))
-              (search-forward "新中文跨行高亮内容测试")
-              (let ((prev-size (buffer-size)))
-                (omnidiff-cycle-layout)
-                (should-not (omnidiff-git-pending-request))
-                (should (eq omnidiff--layout 'side-by-side))
-                (should (eq (overlay-buffer ext-ov) buf))
-                (should (= before-calls 2))
-                (should (= (length after-calls) 2))
-                (should (= (nth 2 (car after-calls)) prev-size))
-                (should (equal (get-text-property (point) 'omnidiff-file) "src/demo.rs"))
-                (should (eql (get-text-property (point) 'omnidiff-line) 2)))
-              ;; In SBS, partial-refine wrapped line 3 preserves refine face on continuation.
-              (save-excursion
-                (goto-char (point-min))
-                (search-forward "_continued_pa")
-                (let ((f1 (get-text-property (match-beginning 0) 'face)))
-                  (should (or (eq f1 'omnidiff-added-refine)
-                              (and (listp f1) (memq 'omnidiff-added-refine f1)))))
-                (search-forward "rt;")
-                (let ((f2 (get-text-property (match-beginning 0) 'face)))
-                  (should (or (eq f2 'omnidiff-added-refine)
-                              (and (listp f2) (memq 'omnidiff-added-refine f2))))))
-              ;; Cycle side-by-side -> stacked in memory.
-              (omnidiff-cycle-layout)
-              (should-not (omnidiff-git-pending-request))
-              (should (eq omnidiff--layout 'stacked))
-              (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
-                (should (string-search " BEFORE \n" txt))
-                (should (string-search " AFTER  \n" txt))
-                (should (string-search
-                         "let partial_refine_long_line_0123456789_continued_part;" txt)))
-              ;; Cycle stacked -> unified in memory.
-              (omnidiff-cycle-layout)
-              (should-not (omnidiff-git-pending-request))
-              (should (eq omnidiff--layout 'unified))))
-        (set-frame-width (selected-frame) orig-width)))))
+           (buf (generate-new-buffer " *omnidiff-cached-render*")))
+      (with-current-buffer buf
+        (omnidiff-mode)
+        (setq omnidiff--diff diff)
+        (let ((before-calls 0)
+              (after-calls nil))
+          (add-hook 'before-change-functions
+                    (lambda (_s _e) (cl-incf before-calls)) nil t)
+          (add-hook 'after-change-functions
+                    (lambda (s e old-len) (push (list s e old-len) after-calls)) nil t)
+          (omnidiff-render-buffer diff)
+          (should (= before-calls 1))
+          (should (= (length after-calls) 1))
+          (let ((plan (omnidiff-file-json-render-plan f))
+                (ext-ov (make-overlay (point-min) (point-min) buf))
+                (prev-size (buffer-size)))
+            (should plan)
+            (overlay-put ext-ov 'external-marker t)
+            (omnidiff-render-buffer diff)
+            (should (eq (omnidiff-file-json-render-plan f) plan))
+            (should-not (omnidiff-git-pending-request))
+            (should (eq (overlay-buffer ext-ov) buf))
+            (should (= before-calls 2))
+            (should (= (length after-calls) 2))
+            (should (equal (car after-calls) (list (point-min) (point-max) prev-size))))
+          (search-forward "新中文跨行高亮内容测试")
+          (should (equal (get-text-property (point) 'omnidiff-file) "src/demo.rs"))
+          (should (eql (get-text-property (point) 'omnidiff-line) 2))
+          (let ((mark (omnidiff-theme-dual-token-face 'update)))
+            (should (memq mark (omnidiff-render-test--faces-at (match-beginning 0))))
+            (should (memq mark (omnidiff-render-test--faces-at (point))))
+            (should-not (memq mark (omnidiff-render-test--faces-at (1+ (point))))))
+          (search-forward "    let partial_refine_long_line_0123456789_continued_part;")
+          (let ((mark (omnidiff-theme-dual-token-face 'insert)))
+            (should-not (memq mark (omnidiff-render-test--faces-at (match-beginning 0))))
+            (should (memq mark (omnidiff-render-test--faces-at (+ (match-beginning 0) 4))))
+            (should (memq mark (omnidiff-render-test--faces-at (1- (point)))))))))))
 
-(ert-deftest omnidiff-render-test/dual-side-cursor-restore-across-layouts ()
-  "Cursor side (BEFORE vs AFTER on same line number) persists across layout cycles."
+(ert-deftest omnidiff-render-test/unified-row-order-and-source-coordinates ()
+  "Group old rows before new rows and retain both coordinates on shared rows."
   (omnidiff-test--with-buffer-cleanup
     (let* ((fa (omnidiff-test--make-json-file
                 "a.rs"
@@ -489,33 +411,22 @@
                                     (omnidiff-test--make-hunk 'delete 2 0 2 15))
                 :after-hunks (list (omnidiff-test--make-hunk 'update 1 4 1 12))))
            (diff (omnidiff-test--make-diff fa))
-           (buf (generate-new-buffer " *omnidiff-side-restore*")))
+           (buf (generate-new-buffer " *omnidiff-row-coordinates*")))
       (with-current-buffer buf
         (omnidiff-mode)
-        (setq omnidiff--diff diff
-              omnidiff--layout 'unified)
         (omnidiff-render-buffer diff)
-        ;; Put point on AFTER line 2 ("new_only"), cycle unified -> sbs -> stacked.
-        (goto-char (point-min))
-        (search-forward "new_only")
-        (should (eq (get-text-property (point) 'omnidiff-side) 'after))
-        (omnidiff-cycle-layout) ; -> side-by-side
-        (should (eq (get-text-property (point) 'omnidiff-side) 'after))
-        (should (eql (get-text-property (point) 'omnidiff-new-line) 2))
-        (omnidiff-cycle-layout) ; -> stacked
-        (should (eq (get-text-property (point) 'omnidiff-side) 'after))
-        (should (string-search "new_only"
-                               (buffer-substring-no-properties
-                                (line-beginning-position) (line-end-position))))
-        ;; Put point on BEFORE line 2 ("old_only") in stacked -> stays on BEFORE.
-        (goto-char (point-min))
-        (search-forward "old_only")
-        (should (eq (get-text-property (point) 'omnidiff-side) 'before))
-        (omnidiff-cycle-layout) ; -> unified
-        (should (eq (get-text-property (point) 'omnidiff-side) 'before))
-        (should (string-search "old_only"
-                               (buffer-substring-no-properties
-                                (line-beginning-position) (line-end-position))))))))
+        (pcase-dolist (`(,text ,side ,old ,new)
+                       '(("keep_top" both 1 1)
+                         ("old_only" before 2 nil)
+                         ("removed_line" before 3 nil)
+                         ("new_only" after nil 2)
+                         ("keep_bot" both 4 3)))
+          (search-forward text)
+          (dolist (pos (list (line-beginning-position) (point) (line-end-position)))
+            (should (eq (get-text-property pos 'omnidiff-side) side))
+            (should (eql (get-text-property pos 'omnidiff-old-line) old))
+            (should (eql (get-text-property pos 'omnidiff-new-line) new))
+            (should (eql (get-text-property pos 'omnidiff-line) (or new old)))))))))
 
 (ert-deftest omnidiff-render-test/ret-on-deleted-line-and-folded-hunk-nav ()
   "RET on deleted line lands near working line; hunk nav skips folded files."
@@ -539,8 +450,7 @@
         (with-current-buffer buf
           (omnidiff-mode)
           (setq omnidiff--diff diff
-                omnidiff--repo-dir dir
-                omnidiff--layout 'unified)
+                omnidiff--repo-dir dir)
           (omnidiff-render-buffer diff)
           ;; RET on deleted-only line 3 jumps to nearest working-tree new line (2 or 3).
           (goto-char (point-min))
@@ -558,92 +468,85 @@
           (should-not (invisible-p (point)))
           (should (equal (get-text-property (point) 'omnidiff-file) "b.rs")))))))
 
-(ert-deftest omnidiff-render-test/json-styles-layouts-and-trailing-comma ()
-  "JSON Overview renders 3 styles x 3 layouts with syntax and safe trailing commas."
+(ert-deftest omnidiff-render-test/token-spans-preserve-native-syntax ()
+  "Mark only changed text, even for whole rows and UTF-8 byte offsets."
+  (let* ((prefix "(message \"同")
+         (start (string-bytes prefix))
+         (end (+ start 3))
+         (before "(message \"gone\")")
+         (after "(message \"added\")")
+         (file (omnidiff-test--make-json-file
+                "demo.el" (concat prefix "old!\")\n" before "\n")
+                (concat prefix "new!\")\n" after "\n")
+                :before-hunks (list (omnidiff-test--make-hunk 'update 0 start 0 end)
+                                    (omnidiff-test--make-hunk 'delete 1 0 1 (string-bytes before)))
+                :after-hunks (list (omnidiff-test--make-hunk 'update 0 start 0 end)
+                                   (omnidiff-test--make-hunk 'insert 1 0 1 (string-bytes after))))))
+    (with-temp-buffer
+      (omnidiff-mode)
+      (omnidiff-render-buffer (omnidiff-test--make-diff file))
+      (dolist (entry '(("old" update) ("gone" delete) ("new" update) ("added" insert)))
+        (search-forward (car entry))
+        (let* ((op (cadr entry))
+               (mark (omnidiff-theme-dual-token-face op))
+               (start (match-beginning 0))
+               (stop (match-end 0)))
+          (should (eq (face-attribute mark :background nil t) 'unspecified))
+          (should (eq (face-attribute mark :foreground nil t) 'unspecified))
+          (should-not (eq (face-attribute mark :extend nil t) t))
+          (dolist (pos (list start (1- stop)))
+            (should (equal (get-text-property pos 'face)
+                           (list mark 'font-lock-string-face))))
+          (when (eq op 'update)
+            ;; The CJK prefix and punctuation share the string but not the edit.
+            (dolist (pos (list (1- start) stop))
+              (should (equal (omnidiff-render-test--faces-at pos)
+                             '(font-lock-string-face)))))
+          (should-not (get-text-property (line-end-position) 'face)))))))
+
+(ert-deftest omnidiff-render-test/json-tokens-and-trailing-comma ()
+  "CLI tokens keep syntax and never mark the old side of a new comma as deleted."
   (skip-unless (executable-find omnidiff-executable))
   (omnidiff-test--with-temp-dir dir
-    (omnidiff-test--with-buffer-cleanup
-      (let* ((demo-a (expand-file-name "demo_a.py" dir))
-             (demo-b (expand-file-name "demo_b.py" dir))
-             (buf (generate-new-buffer " *omnidiff-ov-styles*"))
-             (orig-width (frame-width (selected-frame))))
-        (unwind-protect
-            (progn
-              (set-frame-width (selected-frame) 140)
-              (with-temp-file demo-a
-                (insert "def compute(x):\n"
-                        "    items = [\n"
-                        "        'alpha',\n"
-                        "        'beta'\n"
-                        "    ]\n"
-                        "    return x + 1\n"))
-              (with-temp-file demo-b
-                (insert "def compute(x):\n"
-                        "    items = [\n"
-                        "        'alpha',\n"
-                        "        'beta',\n"
-                        "        'gamma',\n"
-                        "    ]\n"
-                        "    return x + 2\n"))
-              (let* ((f-demo (omnidiff-git-file-from-json
-                              "demo.py" demo-a demo-b "demo.py"
-                              (omnidiff-engine-run-pair demo-a demo-b 'default)))
-                     (diff (omnidiff-test--make-diff f-demo)))
-                (with-current-buffer buf
-                  (omnidiff-mode)
-                  (setq omnidiff--diff diff
-                        omnidiff--repo-dir dir)
-                  (dolist (layout '(unified side-by-side stacked))
-                    (dolist (style '(token subtle-line traditional))
-                      (setq omnidiff--layout layout
-                            omnidiff--highlight-style style)
-                      (let ((omnidiff-overview-auto-fold-trivial nil))
-                        (omnidiff-render-buffer diff))
-                      (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
-                        (should (string-search "demo.py" txt))
-                        (should (string-search "'gamma'" txt))
-                        (when (memq layout '(side-by-side stacked))
-                          (should (string-search " BEFORE " txt))
-                          (should (string-search " AFTER " txt))))
-                      (goto-char (point-min))
-                      (let* ((demo-ov (get-text-property (point-min) 'omnidiff-body-ov))
-                             (body-faces (omnidiff-render-test--collect-faces-in
-                                          (overlay-start demo-ov) (overlay-end demo-ov))))
-                        (pcase style
-                          ('token
-                           (should (cl-some (lambda (f)
-                                              (string-prefix-p "font-lock-" (symbol-name f)))
-                                            body-faces))
-                           (should (memq 'omnidiff-token-update body-faces))
-                           (should (memq 'omnidiff-token-insert body-faces))
-                           (dolist (wash '(omnidiff-added omnidiff-removed
-                                           omnidiff-changed omnidiff-moved))
-                             (should-not (memq wash body-faces))))
-                          ('subtle-line
-                           (should (cl-some (lambda (f)
-                                              (string-prefix-p "font-lock-" (symbol-name f)))
-                                            body-faces))
-                           (should (memq 'omnidiff-token-update body-faces))
-                           (should (memq 'omnidiff-changed body-faces)))
-                          ('traditional
-                           (should (memq 'omnidiff-changed body-faces))
-                           (should (memq 'omnidiff-changed-refine body-faces)))))
-                      ;; In unified layout, single-sided trailing-comma edit does NOT paint
-                      ;; unchanged left `'beta'` line red across any highlight style.
-                      (when (eq layout 'unified)
-                        (goto-char (point-min))
-                        (let ((found-left-beta nil))
-                          (while (and (not found-left-beta) (search-forward "'beta'" nil t))
-                            (let ((bol (line-beginning-position)))
-                              (when (eq (get-text-property bol 'omnidiff-side) 'before)
-                                (setq found-left-beta t)
-                                (let ((line-faces (omnidiff-render-test--collect-faces-in
-                                                   bol (line-end-position))))
-                                  (dolist (red '(omnidiff-removed omnidiff-removed-refine
-                                                 omnidiff-token-delete omnidiff-lineno-removed))
-                                    (should-not (memq red line-faces)))))))
-                          (should found-left-beta))))))))
-          (set-frame-width (selected-frame) orig-width))))))
+    (let ((demo-a (expand-file-name "demo_a.py" dir))
+          (demo-b (expand-file-name "demo_b.py" dir)))
+      (with-temp-file demo-a
+        (insert "def compute(x):\n"
+                "    items = [\n"
+                "        'alpha',\n"
+                "        'beta'\n"
+                "    ]\n"
+                "    return x + 1\n"))
+      (with-temp-file demo-b
+        (insert "def compute(x):\n"
+                "    items = [\n"
+                "        'alpha',\n"
+                "        'beta',\n"
+                "        'gamma',\n"
+                "    ]\n"
+                "    return x + 2\n"))
+      (with-temp-buffer
+        (omnidiff-mode)
+        (setq omnidiff--repo-dir dir)
+        (omnidiff-render-buffer
+         (omnidiff-test--make-diff
+          (omnidiff-git-file-from-json "demo.py" demo-a demo-b "demo.py"
+                                       (omnidiff-engine-run-pair demo-a demo-b 'default))))
+        (search-forward "demo.py")
+        (let* ((body (get-text-property (point-min) 'omnidiff-body-ov))
+               (faces (omnidiff-render-test--collect-faces-in
+                       (overlay-start body) (overlay-end body))))
+          (should (memq 'font-lock-string-face faces))
+          (should (memq (omnidiff-theme-dual-token-face 'update) faces))
+          (should (memq (omnidiff-theme-dual-token-face 'insert) faces)))
+        (search-forward "'beta'")
+        (should (eq (get-text-property (point) 'omnidiff-side) 'before))
+        (let ((faces (omnidiff-render-test--collect-faces-in
+                      (line-beginning-position) (line-end-position))))
+          (should-not (memq (omnidiff-theme-dual-token-face 'delete) faces))
+          (should-not (memq 'omnidiff-lineno-removed faces)))
+        (search-forward "'gamma'")
+        (should (eq (get-text-property (point) 'omnidiff-side) 'after))))))
 
 (ert-deftest omnidiff-render-test/summary-badge-and-auto-fold-trivial ()
   "Summary badge face and auto-folding work on whitespace-only files."
@@ -669,9 +572,7 @@
           (should (eq (omnidiff-engine-file-summary f-ws) 'whitespace-only))
           (with-current-buffer buf
             (omnidiff-mode)
-            (setq omnidiff--diff diff
-                  omnidiff--layout 'unified
-                  omnidiff--highlight-style 'token)
+            (setq omnidiff--diff diff)
             (let ((omnidiff-overview-auto-fold-trivial 'whitespace-and-comments))
               (omnidiff-render-buffer diff)
               (goto-char (point-min))
@@ -774,70 +675,59 @@
         (cnt-h (car (omnidiff-render--header-hints 'container)))
         (std-h (car (omnidiff-render--header-hints 'standalone))))
     (dolist (h (list def-h img-h cnt-h std-h))
-      (should (string-search "? help" h)))
+      (should (string-search "? help" h))
+      (should-not (cl-intersection '("v" "H" "c" "T") (split-string h) :test #'equal)))
     (should (string-search "d dual" def-h))
     (should-not (string-search "d dual" img-h))
-    (should (string-search "1-6 mode" img-h))
+    (should (string-search "1-3 mode" img-h))
     (should (string-search "RET inspect" cnt-h))
+    (should (string-search "w wrap" std-h))
     (should-not (string-search "d dual" std-h))))
 
-(ert-deftest omnidiff-render-test/tab-width-mouse-maps-and-sbs-reflow-folds ()
-  "Tab expansion, mouse click keymaps, and SBS resize reflow preserve folds."
-  (omnidiff-test--with-buffer-cleanup
-    (let ((buf (generate-new-buffer " *omnidiff-ergo-ov*"))
-          (orig-width (frame-width (selected-frame))))
-      (unwind-protect
-          (let* ((omnidiff-overview-tab-width 2)
-                 (f-text (omnidiff-test--make-file
-                          :path "src/alpha.py"
-                          :before-source "\told()\n"
-                          :after-source "\tnew()\n"
-                          :before-hunks (list (omnidiff-test--make-hunk 'update 0 1 0 4))
-                          :after-hunks (list (omnidiff-test--make-hunk 'update 0 1 0 4))))
-                 (f-cont (omnidiff-test--make-file
-                          :path "pkg.zip"
-                          :container
-                          (make-omnidiff-json-container
-                           :family 'archives :unchanged 1
-                           :members (list (make-omnidiff-json-container-member
-                                           :key "inside.txt" :status 'changed)))))
-                 (diff (omnidiff-test--make-diff (list f-text f-cont))))
-            (with-current-buffer buf
-              (omnidiff-mode)
-              (set-window-buffer (selected-window) buf)
-              (set-frame-width (selected-frame) 120)
-              (setq omnidiff--diff diff
-                    omnidiff--layout 'side-by-side)
-              (omnidiff-render-buffer diff)
-              ;; Custom 2-col tab expansion applied.
-              (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
-                (should (string-search "  old()" txt))
-                (should (string-search "  new()" txt))
-                (should (string-search " BEFORE " txt))
-                (should (string-search " AFTER  " txt)))
-              ;; File header, hunk header, and container member rows have mouse-1 keymaps.
-              (goto-char (point-min))
-              (should (eq (lookup-key (get-text-property (point) 'keymap) [mouse-1])
-                          #'omnidiff-render--mouse-toggle-fold))
-              (omnidiff-next-hunk)
-              (should (eq (lookup-key (get-text-property (point) 'keymap) [mouse-1])
-                          #'omnidiff-render--mouse-toggle-fold))
-              (search-forward "inside.txt")
-              (should (eq (lookup-key (get-text-property (match-beginning 0) 'keymap) [mouse-1])
-                          #'omnidiff-render--mouse-container-jump))
-              ;; Fold first file, resize window narrower, trigger reflow -> fold preserved.
-              (goto-char (point-min))
-              (omnidiff-toggle-fold)
-              (should (overlay-get (get-text-property (point) 'omnidiff-body-ov) 'invisible))
-              (set-frame-width (selected-frame) 90)
-              (omnidiff--reflow-sbs-buffer buf)
-              (should (= omnidiff--last-sbs-width (window-body-width (selected-window))))
-              (goto-char (point-min))
-              (should (overlay-get (get-text-property (point) 'omnidiff-body-ov) 'invisible))))
-        (set-frame-width (selected-frame) orig-width)))))
+(ert-deftest omnidiff-render-test/tab-width-mouse-maps-and-folds ()
+  "Tab expansion and mouse bindings work independently of wrapping and folds."
+  (let* ((omnidiff-overview-tab-width 2)
+         (f-text (omnidiff-test--make-file
+                  :path "src/alpha.py"
+                  :before-source "\told()\n"
+                  :after-source "\tnew()\n"
+                  :before-hunks (list (omnidiff-test--make-hunk 'update 0 1 0 4))
+                  :after-hunks (list (omnidiff-test--make-hunk 'update 0 1 0 4))))
+         (f-cont (omnidiff-test--make-file
+                  :path "pkg.zip"
+                  :container
+                  (make-omnidiff-json-container
+                   :family 'archives :unchanged 1
+                   :members (list (make-omnidiff-json-container-member
+                                   :key "inside.txt" :status 'changed)))))
+         (diff (omnidiff-test--make-diff (list f-text f-cont))))
+    (with-temp-buffer
+      (omnidiff-mode)
+      (setq omnidiff--diff diff)
+      (omnidiff-render-buffer diff)
+      (should (eq (lookup-key (get-text-property (point) 'keymap) [mouse-1])
+                  #'omnidiff-render--mouse-toggle-fold))
+      (omnidiff-next-hunk)
+      (should (eq (lookup-key (get-text-property (point) 'keymap) [mouse-1])
+                  #'omnidiff-render--mouse-toggle-fold))
+      ;; The rail contributes one space after the sign, the source tab two.
+      (search-forward "┃ ~   old()")
+      (search-forward "┃ ~   new()")
+      (search-forward "inside.txt")
+      (should (eq (lookup-key (get-text-property (match-beginning 0) 'keymap) [mouse-1])
+                  #'omnidiff-render--mouse-container-jump))
+      (search-forward "RET inspect member")
+      (should (eolp))
+      (goto-char (point-min))
+      (omnidiff-toggle-fold)
+      (let ((body (get-text-property (point) 'omnidiff-body-ov)))
+        (should (overlay-get body 'invisible))
+        (omnidiff-toggle-wrap)
+        (should (eq (get-text-property (point) 'omnidiff-body-ov) body))
+        (should (overlay-get body 'invisible))))))
 
 (ert-deftest omnidiff-render-test/json-render-plan-cache-and-lazy-folding ()
-  "Overview caches render plans across layout/style cycles and lazily unfolds."
+  "Overview reuses plans on re-render and builds folded files on demand."
   (skip-unless (executable-find omnidiff-executable))
   (omnidiff-test--with-temp-dir dir
     (omnidiff-test--with-buffer-cleanup
@@ -865,8 +755,6 @@
             (with-current-buffer buf
               (omnidiff-mode)
               (setq omnidiff--diff diff
-                    omnidiff--layout 'unified
-                    omnidiff--highlight-style 'token
                     omnidiff--repo-dir dir)
               ;; 1. Auto-folded trivial file skips plan construction on initial render.
               (let ((omnidiff-overview-auto-fold-trivial 'whitespace-and-comments))
@@ -877,16 +765,10 @@
                 (let ((ws-ov (get-text-property (line-beginning-position) 'omnidiff-body-ov)))
                   (should (eq (overlay-get ws-ov 'invisible) 'omnidiff-fold))
                   (should (eq (overlay-get ws-ov 'omnidiff-lazy-file) f2))
-                  ;; 2. Cycling layouts and highlight styles hits cache and keeps ws.py lazy.
-                  (omnidiff-cycle-layout) ; -> side-by-side
-                  (omnidiff-cycle-layout) ; -> stacked
-                  (omnidiff-cycle-layout) ; -> unified
-                  (omnidiff-cycle-highlight-style) ; -> subtle-line
-                  (omnidiff-cycle-highlight-style) ; -> traditional
-                  (omnidiff-cycle-highlight-style) ; -> token
+                  ;; 2. Re-rendering reuses the open file's plan and keeps ws.py lazy.
+                  (omnidiff-render-buffer diff '("ws.py"))
                   (should (equal built-paths '("code.py")))
-                  ;; 3. Switch to side-by-side while folded, then expand on demand.
-                  (omnidiff-cycle-layout) ; -> side-by-side
+                  ;; 3. Expanding materializes just the folded file.
                   (goto-char (point-min))
                   (search-forward "ws.py")
                   (beginning-of-line)
@@ -901,9 +783,9 @@
                     (let ((body-txt (buffer-substring-no-properties
                                      (overlay-start ws-ov2) (overlay-end ws-ov2))))
                       (should (string-search "return 1" body-txt))))
-                  ;; 4. Re-folding and cycling layout reuses cached plan on next unfold.
+                  ;; 4. Re-fold, render, and expand again using the cached plan.
                   (omnidiff-toggle-fold)
-                  (omnidiff-cycle-layout) ; -> stacked
+                  (omnidiff-render-buffer diff '("ws.py"))
                   (goto-char (point-min))
                   (search-forward "ws.py")
                   (beginning-of-line)
@@ -950,7 +832,9 @@
             (with-current-buffer buf
               (omnidiff-mode)
               (set-window-buffer (selected-window) buf)
-              (set-frame-width (selected-frame) 80)
+              ;; Batch Emacs may forbid even a no-op resize of its 80-column TTY.
+              (unless (= orig-width 80) (set-frame-width (selected-frame) 80))
+              (should (= (window-body-width (selected-window)) 80))
               (setq omnidiff--reviewed-files (make-hash-table :test #'equal))
               (puthash long-path "sig" omnidiff--reviewed-files)
               (let ((omnidiff-overview-auto-fold-trivial nil))
@@ -971,6 +855,8 @@
                      (stats-w (string-width stats-str)))
                 (should align-spec)
                 (should (integerp align-cols))
+                (should (equal (overlay-get rev-ov 'before-string) " ✓"))
+                (should (string-search "reviewed 1/1" (omnidiff-render-header-line)))
                 ;; Right margin on TTY is 2 cols (not 16 cols!).
                 (should (= align-cols (+ stats-w 2)))
                 ;; Left content (including ✓ overlay) + right-aligned stats fit in 80 cols.
@@ -978,33 +864,7 @@
                 ;; Filename suffix survives truncation.
                 (should (string-search "SuperLongComponentName.tsx"
                                        (buffer-substring-no-properties bol eol))))))
-        (set-frame-width (selected-frame) orig-width)))))
-
-(ert-deftest omnidiff-render-test/initial-sbs-width-tracking ()
-  "`omnidiff-render-buffer' initializes `omnidiff--last-sbs-width' for SBS."
-  (omnidiff-test--with-buffer-cleanup
-    (let* ((buf (generate-new-buffer " *omnidiff-sbs-init-w*"))
-           (f (omnidiff-test--make-json-file
-               "a.py" "x = 1\n" "x = 2\n"
-               :before-hunks (list (omnidiff-test--make-hunk 'update 0 4 0 5))
-               :after-hunks (list (omnidiff-test--make-hunk 'update 0 4 0 5))))
-           (diff (omnidiff-test--make-diff f)))
-      (with-current-buffer buf
-        (omnidiff-mode)
-        (set-window-buffer (selected-window) buf)
-        ;; Initial render in side-by-side records live window body width.
-        (setq omnidiff--layout 'side-by-side
-              omnidiff--last-sbs-width nil)
-        (omnidiff-render-buffer diff)
-        (should (eql omnidiff--last-sbs-width (window-body-width (selected-window))))
-        ;; Rendering in unified resets tracked SBS width to nil.
-        (setq omnidiff--layout 'unified)
-        (omnidiff-render-buffer diff)
-        (should-not omnidiff--last-sbs-width)
-        ;; Rendering in stacked also keeps tracked SBS width nil.
-        (setq omnidiff--layout 'stacked)
-        (omnidiff-render-buffer diff)
-        (should-not omnidiff--last-sbs-width)))))
+        (unless (= orig-width 80) (set-frame-width (selected-frame) orig-width))))))
 
 (ert-deftest omnidiff-render-test/inverted-json-plan-large-file ()
   "Inverted JSON plan materializes only visible rows and skips identical files."
@@ -1087,8 +947,7 @@
       (should-not (eq f1 f2))
       (with-current-buffer buf
         (omnidiff-mode)
-        (setq omnidiff--diff diff
-              omnidiff--layout 'unified)
+        (setq omnidiff--diff diff)
         ;; 1. Eager render: headers and bodies carry distinct `eq' `omnidiff-file-obj'.
         (let ((omnidiff-overview-auto-fold-trivial nil)
               (omnidiff-overview-auto-fold-threshold nil))
@@ -1211,7 +1070,7 @@
                         f-lazy))))))))
 
 (ert-deftest omnidiff-render-test/static-op-style-and-batch-caches ()
-  "Static `omnidiff-op-style' entries are `eq' and batch caches are shared."
+  "Static `omnidiff-op-style' entries are `eq' and a batch shares header widths."
   ;; 1. All 10 (op, moved-p) combinations return static `eq' `omnidiff-op-style' structs.
   (let ((seen nil))
     (dolist (op '(insert delete update move context))
@@ -1223,26 +1082,19 @@
           (should-not (memq s1 seen))
           (push s1 seen))))
     (should (= (length seen) 10)))
-  ;; 2. `omnidiff-render-call-with-batch-caches' binds caches and reuses them across nesting.
-  (should-not omnidiff-render--sbs-metrics-cache)
+  ;; 2. Nested batches share the header width cache.
   (should-not omnidiff-render--pixel-width-cache)
   (omnidiff-render-call-with-batch-caches
    (lambda ()
-     (let ((outer-sbs omnidiff-render--sbs-metrics-cache)
-           (outer-px omnidiff-render--pixel-width-cache))
-       (should (hash-table-p outer-sbs))
+     (let ((outer-px omnidiff-render--pixel-width-cache))
        (should (hash-table-p outer-px))
-       (let ((m1 (omnidiff-render--sbs-metrics 4))
-             (w1 (omnidiff-render--string-pixel-width "sample-header")))
-         (should (= (hash-table-count outer-sbs) 1))
+       (let ((w1 (omnidiff-render--string-pixel-width "sample-header")))
          (should (= (hash-table-count outer-px) 1))
          (omnidiff-render-call-with-batch-caches
           (lambda ()
-            (should (eq omnidiff-render--sbs-metrics-cache outer-sbs))
             (should (eq omnidiff-render--pixel-width-cache outer-px))
-            (should (eq (omnidiff-render--sbs-metrics 4) m1))
-            (should (= (omnidiff-render--string-pixel-width "sample-header") w1))))))))
-  (should-not omnidiff-render--sbs-metrics-cache)
+            (should (= (omnidiff-render--string-pixel-width "sample-header") w1))
+            (should (= (hash-table-count outer-px) 1))))))))
   (should-not omnidiff-render--pixel-width-cache))
 
 (ert-deftest omnidiff-render-test/file-count-excludes-empty-target-placeholders ()
@@ -1262,8 +1114,7 @@
            (diff (omnidiff-test--make-diff (list f-real f-empty) "commit 1234567\n")))
       (with-current-buffer buf
         (omnidiff-mode)
-        (setq omnidiff--diff diff
-              omnidiff--layout 'unified)
+        (setq omnidiff--diff diff)
         (omnidiff-render-buffer diff)
         (should (= omnidiff--file-count 1))
         (let ((hdr (substring-no-properties (omnidiff-render-header-line)))

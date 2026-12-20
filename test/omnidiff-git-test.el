@@ -22,6 +22,10 @@
 (require 'cl-lib)
 (require 'subr-x)
 (require 'omnidiff-test-helper)
+(require 'omnidiff-container)
+(require 'omnidiff-image)
+(require 'omnidiff-magit)
+(require 'omnidiff-tui)
 
 (declare-function loaddefs-generate "loaddefs-gen"
                   (dirs output-file &optional excluded-files extra-data
@@ -125,7 +129,8 @@
            (expected-cmds '(omnidiff-files
                             omnidiff-buffers
                             omnidiff-buffer-vs-head
-                            omnidiff-magit-dual
+                            omnidiff-magit
+                            omnidiff-open-in-tui
                             omnidiff-diff
                             omnidiff-show
                             omnidiff-mode
@@ -165,7 +170,8 @@
       (dolist (entry '(omnidiff-files
                        omnidiff-buffers
                        omnidiff-buffer-vs-head
-                       omnidiff-magit-dual
+                       omnidiff-magit
+                       omnidiff-open-in-tui
                        omnidiff-dual-open))
         (with-temp-buffer
           (let ((rc (call-process
@@ -261,8 +267,8 @@
             (kill-buffer linger-buf)
             (should-not (process-live-p sp))))))))
 
-(ert-deftest omnidiff-git-test/rapid-view-cycling ()
-  "In-flight `v' updates layout in place; cached `v' renders with 0 spawns."
+(ert-deftest omnidiff-git-test/pending-preset-replaces-request ()
+  "Changing the preset cancels pending work; failure preserves the last diff."
   (let ((omnidiff-executable (or (executable-find "true") "/usr/bin/true")))
     (omnidiff-test--with-temp-dir dir
       (omnidiff-test--with-buffer-cleanup
@@ -272,57 +278,37 @@
             (setq omnidiff--command '("sh" "-c" "sleep 0.12; printf 'commit ok\\n'")
                   omnidiff--label "rapid"
                   omnidiff--repo-dir dir
-                  omnidiff--layout 'unified
                   omnidiff--preset 'default)
-            ;; First `v' with no cached diff launches a request for side-by-side.
-            (omnidiff-cycle-layout)
-            (should (eq omnidiff--layout 'unified))
-            (let ((first-req omnidiff--active-request)
-                  (first-proc (omnidiff--request-proc omnidiff--active-request)))
-              (should (eq (omnidiff--request-layout first-req) 'side-by-side))
-              ;; Second `v' while in flight updates target layout IN PLACE without restarting.
-              (omnidiff-cycle-layout)
-              (should (eq omnidiff--active-request first-req))
-              (should (eq (omnidiff--request-proc omnidiff--active-request) first-proc))
-              (should (eq (omnidiff--request-layout omnidiff--active-request) 'stacked))
-              ;; `m' still spawns a new request inheriting the updated stacked layout.
+            (omnidiff-refresh)
+            (let ((first-req omnidiff--active-request))
+              (should first-req)
               (omnidiff-cycle-preset)
-              (should-not (eq omnidiff--active-request first-req))
-              (should (eq (omnidiff--request-layout omnidiff--active-request) 'stacked))
+              (should-not (eq first-req omnidiff--active-request))
               (should (eq (omnidiff--request-preset omnidiff--active-request) 'minimal)))
             ;; Wait for the final request to commit and cache `omnidiff--diff'.
             (omnidiff-test--wait-request buf 5.0)
             (should-not omnidiff--active-request)
             (should (omnidiff-diff-p omnidiff--diff))
-            (should (eq omnidiff--layout 'stacked))
             (should (eq omnidiff--preset 'minimal))
-            ;; With cached `omnidiff--diff', pressing `v' switches instantly with 0 subprocesses.
-            (let ((cached omnidiff--diff))
-              (omnidiff-cycle-layout)
-              (should-not omnidiff--active-request)
-              (should (eq omnidiff--layout 'unified))
-              (should (eq omnidiff--diff cached)))
             ;; Failed `m' leaves committed state and cached diff intact.
             (setq omnidiff--command '("sh" "-c" "exit 1"))
             (omnidiff-cycle-preset)
             (omnidiff-test--wait-request buf 5.0)
             (should-not omnidiff--active-request)
-            (should (eq omnidiff--layout 'unified))
+
             (should (eq omnidiff--preset 'minimal))
             (should (omnidiff-diff-p omnidiff--diff))
-            ;; Cycling `v' during an in-flight request for repo B preserves repo B metadata.
+            ;; A new request commits its own repository metadata.
             (omnidiff-test--with-temp-dir dir-b
               (omnidiff-run buf '("sh" "-c" "sleep 0.12; printf 'commit repo-b\\n'")
-                            "repo-b" dir-b 'default 'unified)
+                            "repo-b" dir-b 'default)
               (let ((b-proc (omnidiff--request-proc omnidiff--active-request)))
-                (omnidiff-cycle-layout)
-                (should (eq (omnidiff--request-proc omnidiff--active-request) b-proc))
+                (should (process-live-p b-proc))
                 (should (equal (omnidiff--request-repo-dir omnidiff--active-request) dir-b))
                 (should (equal (omnidiff--request-label omnidiff--active-request) "repo-b"))
                 (omnidiff-test--wait-request buf 5.0))
               (should (equal omnidiff--repo-dir dir-b))
-              (should (equal omnidiff--label "repo-b"))
-              (should (eq omnidiff--layout 'side-by-side)))))))))
+              (should (equal omnidiff--label "repo-b")))))))))
 
 (ert-deftest omnidiff-git-test/runner-pipe-and-progress-message ()
   "`omnidiff-run' uses a pipe connection and logs a start progress message."
@@ -381,7 +367,7 @@
       (cl-flet ((run-cmd (cmd label max-par)
                   (let ((omnidiff-max-parallel max-par)
                         (buf (generate-new-buffer (format " *omnidiff-par-%s-%d*" label max-par))))
-                    (omnidiff-run buf cmd label repo 'default 'unified)
+                    (omnidiff-run buf cmd label repo 'default)
                     (omnidiff-test--wait-request buf)
                     (with-current-buffer buf
                       (should-not omnidiff--active-request)
@@ -436,7 +422,7 @@
                           ("HEAD~1" ("git" "--no-pager" "diff" "--ext-diff" "HEAD~1") 5 "brand_new")
                           ("unstaged" ("git" "--no-pager" "diff" "--ext-diff") 2 "brand_new")))
             (let ((buf (generate-new-buffer (format " *omnidiff-par-json-%s*" (nth 0 spec)))))
-              (omnidiff-run buf (nth 1 spec) (nth 0 spec) repo 'default 'unified)
+              (omnidiff-run buf (nth 1 spec) (nth 0 spec) repo 'default)
               (omnidiff-test--wait-request buf)
               (with-current-buffer buf
                 (should-not omnidiff--active-request)
@@ -456,7 +442,7 @@
                   (let ((omnidiff-max-parallel max-par)
                         (buf (generate-new-buffer (format " *omnidiff-ad-%s-%d*" preset max-par))))
                     (omnidiff-run buf '("git" "--no-pager" "show" "--ext-diff" "HEAD")
-                                  "show HEAD" repo preset 'unified)
+                                  "show HEAD" repo preset)
                     (omnidiff-test--wait-request buf)
                     (with-current-buffer buf
                       (list (buffer-substring-no-properties (point-min) (point-max))
@@ -486,7 +472,7 @@
         (let ((omnidiff-max-parallel 4)
               (buf (generate-new-buffer " *omnidiff-ad-json*")))
           (omnidiff-run buf '("git" "--no-pager" "show" "--ext-diff" "HEAD")
-                        "show HEAD" repo 'default 'unified)
+                        "show HEAD" repo 'default)
           (omnidiff-test--wait-request buf)
           (with-current-buffer buf
             (should (= omnidiff--file-count 7))
@@ -537,7 +523,7 @@
                   (let ((omnidiff-max-parallel max-par)
                         (omnidiff-executable (or bin-override omnidiff-executable))
                         (buf (generate-new-buffer (format " *omnidiff-edge-%s-%d*" label max-par))))
-                    (omnidiff-run buf cmd label repo 'default 'unified)
+                    (omnidiff-run buf cmd label repo 'default)
                     (omnidiff-test--wait-request buf)
                     (with-current-buffer buf
                       (buffer-substring-no-properties (point-min) (point-max))))))
@@ -608,7 +594,7 @@
                          (error "synthetic json parse boom")
                        (funcall orig-json-parse json-str)))))
           (omnidiff-run buf '("git" "--no-pager" "diff" "--ext-diff")
-                        "parse-err-json" repo 'default 'unified)
+                        "parse-err-json" repo 'default)
           (omnidiff-test--wait-request buf 5.0)
           (with-current-buffer buf
             (should-not omnidiff--active-request)
@@ -620,7 +606,7 @@
         (cl-letf (((symbol-function 'omnidiff--prepare-parallel-work)
                    (lambda (&rest _) (error "synthetic prep boom"))))
           (omnidiff-run buf '("git" "--no-pager" "diff" "--ext-diff")
-                        "prep-err" repo 'default 'unified)
+                        "prep-err" repo 'default)
           (omnidiff-test--wait-request buf 5.0)
           (with-current-buffer buf
             (should-not omnidiff--active-request)))))))
@@ -666,12 +652,12 @@
         (let ((omnidiff-max-parallel 4)
               (omnidiff-max-parallel-blob-bytes 32))
           (omnidiff-run buf-cap '("git" "--no-pager" "show" "--ext-diff" "HEAD")
-                        "cap" repo 'default 'unified)
+                        "cap" repo 'default)
           (omnidiff-test--wait-request buf-cap))
         (let ((omnidiff-max-parallel 1)
               (omnidiff-max-parallel-blob-bytes 32))
           (omnidiff-run buf-ser '("git" "--no-pager" "show" "--ext-diff" "HEAD")
-                        "ser" repo 'default 'unified)
+                        "ser" repo 'default)
           (omnidiff-test--wait-request buf-ser))
         (with-current-buffer buf-cap
           (let ((f (car (omnidiff-diff-files omnidiff--diff)))
@@ -692,7 +678,7 @@
          (raw (concat ":100644 100644 " sha-a " " sha-b " M\0dir/a\r\nb.el\0"))
          (parsed (omnidiff--parse-raw-git-entries (string-to-unibyte raw) 'diff)))
     (should (equal (omnidiff--git-entry-path (cadr parsed)) "dir/a\r\nb.el")))
-  ;; 2. `commit-and-render' displays buffer before rendering so SBS measures target window.
+  ;; 2. Overview rendering uses the actual target window.
   (let ((omnidiff-executable (or (executable-find "true") "/usr/bin/true")))
     (omnidiff-test--with-temp-dir dir
       (omnidiff-test--with-buffer-cleanup
@@ -704,7 +690,7 @@
                     ((symbol-function 'omnidiff-render-buffer)
                      (lambda (&rest args) (push 'render events) (apply orig-render args))))
             (omnidiff-run buf '("sh" "-c" "printf 'commit ok\\n'")
-                          "pop" dir 'default 'side-by-side)
+                          "pop" dir 'default)
             (omnidiff-test--wait-request buf)
             (should (equal (nreverse events) '(pop render)))))))))
 
@@ -718,10 +704,10 @@
       (with-temp-file (expand-file-name "other.txt" repo) (insert "v1\n"))
       (omnidiff-test--git repo "add" ".")
       (omnidiff-test--git repo "commit" "-q" "-m" "root commit")
-      ;; 1. Root commit via `(commit . HEAD)' delegates to `omnidiff-show' with filter.
+      ;; 1. Review a root commit with an explicit file filter.
       (let ((omnidiff-single-file-entry 'overview)
             (buf (get-buffer-create "*git show omnidiff HEAD*")))
-        (omnidiff-diff '(commit . "HEAD") '("run.sh"))
+        (omnidiff-show "HEAD" '("run.sh"))
         (omnidiff-test--wait-request buf)
         (with-current-buffer buf
           (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
@@ -736,11 +722,11 @@
             (buf-p (generate-new-buffer " *omnidiff-mode-p*")))
         (let ((omnidiff-max-parallel 1))
           (omnidiff-run buf-s '("git" "--no-pager" "show" "--ext-diff" "HEAD")
-                        "mode" repo 'default 'unified)
+                        "mode" repo 'default)
           (omnidiff-test--wait-request buf-s))
         (let ((omnidiff-max-parallel 4))
           (omnidiff-run buf-p '("git" "--no-pager" "show" "--ext-diff" "HEAD")
-                        "mode" repo 'default 'unified)
+                        "mode" repo 'default)
           (omnidiff-test--wait-request buf-p))
         (let ((ts (with-current-buffer buf-s
                     (buffer-substring-no-properties (point-min) (point-max))))
@@ -874,7 +860,7 @@
               (should (eq (omnidiff-dual-session-after-buf usess) untr-buf))
               (let ((ins-ovs (omnidiff-test--token-overlays untr-buf)))
                 (should (> (length ins-ovs) 0))
-                (should (cl-every (lambda (ov) (eq (overlay-get ov 'face) 'omnidiff-token-insert))
+                (should (cl-every (lambda (ov) (eq (overlay-get ov 'face) 'omnidiff-dual-token-insert))
                                   ins-ovs)))
               (with-current-buffer untr-buf (omnidiff-dual-quit))))
           (kill-buffer untr-buf))
@@ -912,7 +898,7 @@
                   (omnidiff-test--cleanup-session cached-sess))))))))))
 
 (ert-deftest omnidiff-git-test/multi-file-overview-controls-dual-cycle-and-tui ()
-  "Multi-file Overview (`H', `F', `T'), Dual `]'/`[' cycling, and TUI cleanup."
+  "Unified Overview, Dual file navigation and optional TUI cleanup."
   (skip-unless (and (executable-find omnidiff-executable)
                     (executable-find "git")))
   (omnidiff-test--with-git-repo repo
@@ -933,14 +919,9 @@
         (should-not omnidiff-dual--sessions)
         (with-current-buffer ov-buf
           (should (= omnidiff--file-count 3))
-          ;; 1. `H' cycles highlight style in memory.
-          (should (eq (omnidiff-render-effective-highlight-style) 'token))
-          (omnidiff-cycle-highlight-style)
-          (should (eq omnidiff--highlight-style 'subtle-line))
-          (omnidiff-cycle-highlight-style)
-          (should (eq omnidiff--highlight-style 'traditional))
-          (omnidiff-cycle-highlight-style)
-          (should (eq omnidiff--highlight-style 'token))
+          ;; One Overview presentation; optional tools do not need keys.
+          (dolist (key '("v" "H" "c" "T"))
+            (should-not (keymap-lookup omnidiff-mode-map key nil t)))
           (should-not omnidiff--active-request)
           ;; 2. `F' folds/unfolds trivial `ws_only.py' card while keeping `alpha.py' open.
           (omnidiff-toggle-fold-trivial)
@@ -957,7 +938,7 @@
           (search-forward "ws_only.py")
           (should-not (overlay-get (get-text-property (line-beginning-position) 'omnidiff-body-ov)
                                    'invisible))
-          ;; 3. `T' custom TUI launcher + automatic `omnidiff--tui-tmpdirs' cleanup on kill.
+          ;; 3. Optional TUI launcher cleans up on kill.
           (goto-char (point-min))
           (search-forward "alpha.py")
           (let* ((captured nil)
@@ -973,7 +954,7 @@
               (should (and (stringp tui-tmp) (file-directory-p tui-tmp)))
               (kill-buffer tui-buf)
               (should-not (file-directory-p tui-tmp))))
-          ;; 4. Dual `]'/`[' file cycling reuses session across `alpha.py' <-> `beta.py' + `T'.
+          ;; 4. File cycling reuses the Dual session.
           (goto-char (point-min))
           (search-forward "alpha.py")
           (let ((dsess (omnidiff-open-dual-at-point)))
@@ -991,7 +972,7 @@
                       (setq dual-cap (list argv buf-name dir-arg))
                       (generate-new-buffer buf-name)))
                    (dtui-buf (with-current-buffer (omnidiff-dual-session-after-buf dsess)
-                               (omnidiff-dual-open-tui))))
+                               (omnidiff-open-in-tui))))
               (should (buffer-live-p dtui-buf))
               (should (member "--mode" (nth 0 dual-cap)))
               (let ((dtmp (car (buffer-local-value 'omnidiff--tui-tmpdirs dtui-buf))))
@@ -1243,12 +1224,12 @@ with zipfile.ZipFile(sys.argv[2], 'w') as zf:
           (let ((omnidiff-max-parallel 4)
                 (omnidiff-max-parallel-blob-bytes 500))
             (omnidiff-run buf-batched '("git" "--no-pager" "show" "--ext-diff" "HEAD")
-                          "batched" repo 'default 'unified)
+                          "batched" repo 'default)
             (omnidiff-test--wait-request buf-batched)))
         (let ((omnidiff-max-parallel 4)
               (omnidiff-max-parallel-blob-bytes (* 32 1024 1024)))
           (omnidiff-run buf-full '("git" "--no-pager" "show" "--ext-diff" "HEAD")
-                        "full" repo 'default 'unified)
+                        "full" repo 'default)
           (omnidiff-test--wait-request buf-full))
         (should (> batch-calls 1))
         (with-current-buffer buf-batched
@@ -1270,7 +1251,7 @@ with zipfile.ZipFile(sys.argv[2], 'w') as zf:
       (cl-flet ((run-one (cmd label max-par)
                   (let ((buf (generate-new-buffer (format " *omnidiff-sjson-%s-%d*" label max-par)))
                         (omnidiff-max-parallel max-par))
-                    (omnidiff-run buf cmd label repo 'default 'unified)
+                    (omnidiff-run buf cmd label repo 'default)
                     (omnidiff-test--wait-request buf)
                     (with-current-buffer buf
                       (list (buffer-substring-no-properties (point-min) (point-max))
@@ -1334,7 +1315,7 @@ with zipfile.ZipFile(sys.argv[2], 'w') as zf:
             (omnidiff-max-parallel 4)
             (omnidiff-max-parallel-blob-bytes 8))
         (omnidiff-run buf '("git" "--no-pager" "show" "--ext-diff" "HEAD")
-                      "cap" repo 'default 'unified)
+                      "cap" repo 'default)
         (omnidiff-test--wait-request buf)
         (with-current-buffer buf
           (let ((f (car (omnidiff-diff-files omnidiff--diff)))
@@ -1365,7 +1346,7 @@ with zipfile.ZipFile(sys.argv[2], 'w') as zf:
         (with-temp-file (expand-file-name "b.rs" repo) (insert "fn b() { 2 }\n"))
         (with-temp-file (expand-file-name "c.rs" repo) (insert "fn c() { 2 }\n"))
         (omnidiff-run buf '("git" "--no-pager" "diff" "--ext-diff")
-                      "unstaged" repo 'default 'unified)
+                      "unstaged" repo 'default)
         (omnidiff-test--wait-request buf)
         (with-current-buffer buf
           (should (= omnidiff--file-count 3))
@@ -1388,10 +1369,9 @@ with zipfile.ZipFile(sys.argv[2], 'w') as zf:
             (should (= (point) pos-b))
             (should (string-search "reviewed 1/3"
                                    (substring-no-properties (omnidiff-render-header-line))))
-            ;; Layout cycle preserves reviewed ✓, fold state, and header progress.
-            (omnidiff-cycle-layout)
-            (omnidiff-cycle-layout)
-            (omnidiff-cycle-layout)
+            ;; Refresh preserves the review mark, fold state and progress.
+            (omnidiff-refresh)
+            (omnidiff-test--wait-request (current-buffer))
             (should (omnidiff--file-reviewed-p "a.rs"))
             (let ((pos-a2 (omnidiff--find-file-header-pos "a.rs")))
               (should (equal (substring-no-properties
@@ -1467,7 +1447,7 @@ with zipfile.ZipFile(sys.argv[2], 'w') as zf:
         (omnidiff-test--git repo "add" ".")
         (omnidiff-test--git repo "commit" "-q" "-m" "commit-v1")
         (omnidiff-run buf '("git" "--no-pager" "show" "--ext-diff" "HEAD")
-                      "HEAD" repo 'default 'unified)
+                      "HEAD" repo 'default)
         (omnidiff-test--wait-request buf)
         (with-current-buffer buf
           (should (= (omnidiff-render-reviewed-count) 0))
@@ -1488,7 +1468,7 @@ with zipfile.ZipFile(sys.argv[2], 'w') as zf:
                                  (substring-no-properties (omnidiff-render-header-line)))))))))
 
 (ert-deftest omnidiff-git-test/overview-auto-fold-threshold-ret-dual-and-magit-workflow ()
-  "Auto-fold threshold, RET->Dual, Magit target/refresh, stash, and untracked."
+  "Auto-fold threshold, RET into Dual, stash range and untracked review."
   (skip-unless (and (executable-find omnidiff-executable)
                     (executable-find "git")))
   (omnidiff-test--with-git-repo repo
@@ -1513,7 +1493,7 @@ with zipfile.ZipFile(sys.argv[2], 'w') as zf:
             (omnidiff-single-file-entry 'overview)
             (buf (get-buffer-create "*omnidiff-wf-overview*")))
         (omnidiff-run buf '("git" "--no-pager" "diff" "--ext-diff")
-                      "unstaged" repo 'minimal 'unified nil nil nil)
+                      "unstaged" repo 'minimal)
         (omnidiff-test--wait-request buf)
         (with-current-buffer buf
           (dolist (name '("f1.py" "f2.py" "f3.py" "f4.py"))
@@ -1529,49 +1509,25 @@ with zipfile.ZipFile(sys.argv[2], 'w') as zf:
             (should (= (plist-get (omnidiff-dual--session-nav-callbacks dual-sess) :file-total)
                        4))
             (omnidiff-test--cleanup-session dual-sess))))
-      ;; 2. Magit DWIM with target-spec lands in Dual on file+line & refreshes Magit on quit.
-      (let* ((omnidiff-overview-auto-fold-threshold 4)
-             (omnidiff-magit-file-entry 'dual)
-             (omnidiff-single-file-entry 'auto)
-             (refreshed nil)
-             (fake-magit (generate-new-buffer " *fake-magit*")))
-        (cl-letf (((symbol-function 'magit-refresh)
-                   (lambda () (setq refreshed t))))
-          (with-current-buffer fake-magit
-            (put 'omnidiff-git-test--fake-magit-mode 'derived-mode-parent 'magit-mode)
-            (setq major-mode 'omnidiff-git-test--fake-magit-mode))
-          (omnidiff-diff nil nil
-                         (list :file "f3.py" :line 2 :side 'after
-                               :origin-buf fake-magit))
-          (omnidiff-test--wait-request (get-buffer "*git diff omnidiff*"))
-          (let ((dual-sess (car omnidiff-dual--sessions)))
-            (should (omnidiff-dual-session-p dual-sess))
-            (should (equal (omnidiff-dual-session-display-path dual-sess) "f3.py"))
-            (should (= (plist-get (omnidiff-dual--session-nav-callbacks dual-sess) :file-total)
-                       4))
-            (with-current-buffer (omnidiff-dual-session-after-buf dual-sess)
-              (should (= (line-number-at-pos) 2)))
-            (setf (omnidiff-dual--session-mutated-p dual-sess) t)
-            (omnidiff-test--cleanup-session dual-sess)
-            (should refreshed))))
-      ;; 3. Magit stash diff runs cleanly via `(stash . "stash@{0}")'.
-      (let ((omnidiff-single-file-entry 'overview))
-        (omnidiff-diff (cons 'stash "stash@{0}"))
-        (let ((stash-buf (get-buffer "*git diff omnidiff stash@{0}*")))
-          (should (buffer-live-p stash-buf))
-          (omnidiff-test--wait-request stash-buf)
-          (with-current-buffer stash-buf
-            (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
-              (should (string-search "f1.py" txt))
-              (should (string-search "99" txt))))))
-      ;; 4. Untracked file DWIM opens Dual comparing `/dev/null' vs `untracked.py'.
-      (let ((untracked-sess
-             (omnidiff-diff nil nil (list :file "untracked.py" :untracked t))))
-        (should (omnidiff-dual-session-p untracked-sess))
-        (should (equal (omnidiff-dual-session-before-label untracked-sess) "/dev/null"))
-        (should (string-search "untracked.py"
-                               (omnidiff-dual-session-display-path untracked-sess)))
-        (omnidiff-test--cleanup-session untracked-sess)))))
+      ;; Use the same revision and file routing as Magit without loading Magit.
+      (let* ((spec (omnidiff-magit--command '(stash . "stash@{0}")))
+             (stash-buf (generate-new-buffer " *omnidiff-stash*")))
+        (omnidiff-run stash-buf (nth 2 spec) (cadr spec) repo)
+        (omnidiff-test--wait-request stash-buf)
+        (with-current-buffer stash-buf
+          (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
+            (should (string-search "f1.py" txt))
+            (should (string-search "99" txt)))))
+      ;; Exercise the untracked CLI worker path even without Magit installed.
+      (let* ((buf (generate-new-buffer " *omnidiff-untracked*"))
+             (cmd (nth 2 (omnidiff-magit--command 'untracked))))
+        (omnidiff-run buf (append cmd '("--" "untracked.py")) "untracked" repo nil :auto-open t)
+        (omnidiff-test--wait-request buf)
+        (let ((session (car omnidiff-dual--sessions)))
+          (should (omnidiff-dual-session-p session))
+          (should (equal (omnidiff-dual-session-before-label session) "/dev/null"))
+          (should (equal "untracked.py" (omnidiff-dual-session-display-path session)))
+          (omnidiff-test--cleanup-session session))))))
 
 ;;; New P0/P1 regression tests for `omnidiff-git.el' & `omnidiff.el'
 
@@ -1745,7 +1701,7 @@ with zipfile.ZipFile(sys.argv[2], 'w') as zf:
       (omnidiff-test--git repo "commit" "-q" "-am" "top-non-empty")
       (let ((buf (generate-new-buffer " *omnidiff-trailing-empty*")))
         (omnidiff-run buf '("git" "--no-pager" "show" "--ext-diff" "HEAD~2..HEAD")
-                      "show range" repo 'default 'unified)
+                      "show range" repo 'default)
         (omnidiff-test--wait-request buf)
         (with-current-buffer buf
           (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
@@ -1771,8 +1727,7 @@ with zipfile.ZipFile(sys.argv[2], 'w') as zf:
            (buf (generate-new-buffer " *omnidiff-same-path*")))
       (with-current-buffer buf
         (omnidiff-mode)
-        (setq omnidiff--diff diff
-              omnidiff--layout 'unified)
+        (setq omnidiff--diff diff)
         (omnidiff-render-buffer diff)
         (let ((pos1 (omnidiff--find-file-header-pos f1))
               (pos2 (omnidiff--find-file-header-pos f2)))
@@ -1887,8 +1842,7 @@ with zipfile.ZipFile(sys.argv[2], 'w') as zf:
            (buf (generate-new-buffer " *omnidiff-bounded-restore*")))
       (with-current-buffer buf
         (omnidiff-mode)
-        (setq omnidiff--diff diff
-              omnidiff--layout 'unified)
+        (setq omnidiff--diff diff)
         (omnidiff-render-buffer diff)
         ;; Asking for line 50 in `a.rs' (which only has lines 1..3) MUST stay in `a.rs'
         ;; and never leak into `b.rs' line 50!
@@ -2008,8 +1962,7 @@ with zipfile.ZipFile(sys.argv[2], 'w') as zf:
            (omnidiff-overview-auto-fold-threshold 2))
       (with-current-buffer buf
         (omnidiff-mode)
-        (setq omnidiff--diff diff
-              omnidiff--layout 'unified)
+        (setq omnidiff--diff diff)
         (omnidiff-render-buffer diff)
         (let ((body-ovs (cl-remove-if-not
                          (lambda (ov) (overlay-get ov 'omnidiff-file-body))
@@ -2068,7 +2021,7 @@ with zipfile.ZipFile(sys.argv[2], 'w') as zf:
                      (setq dual-opened t)
                      (error "Should not open Dual for oversized blob"))))
           (omnidiff-run buf '("git" "--no-pager" "show" "--ext-diff" "HEAD~1")
-                        "asym-grow" repo 'default 'unified nil nil t)
+                        "asym-grow" repo 'default :auto-open t)
           (omnidiff-test--wait-request buf))
         (should-not dual-opened)
         (with-current-buffer buf
@@ -2084,14 +2037,14 @@ with zipfile.ZipFile(sys.argv[2], 'w') as zf:
             (goto-char (omnidiff--find-file-header-pos f))
             (let ((err (should-error (omnidiff-open-dual-at-point) :type 'user-error)))
               (should (string-search "File exceeds blob size limit" (error-message-string err)))
-              (should (string-search "T" (error-message-string err)))))))
+              (should (string-search "omnidiff-open-in-tui" (error-message-string err)))))))
       ;; 2. Reverse direction: oversized BEFORE vs small AFTER (`HEAD`).
       (let ((buf2 (generate-new-buffer " *omnidiff-asym-shrink*"))
             (omnidiff-max-parallel 4)
             (omnidiff-max-parallel-blob-bytes 64)
             (omnidiff-single-file-entry 'auto))
         (omnidiff-run buf2 '("git" "--no-pager" "show" "--ext-diff" "HEAD")
-                      "asym-shrink" repo 'default 'unified nil nil t)
+                      "asym-shrink" repo 'default :auto-open t)
         (omnidiff-test--wait-request buf2)
         (with-current-buffer buf2
           (let ((f (car (omnidiff-diff-files omnidiff--diff)))
@@ -2133,7 +2086,7 @@ with zipfile.ZipFile(sys.argv[2], 'w') as zf:
                        (push path read-paths)
                        (apply orig-read path args))))
             (omnidiff-run buf '("git" "--no-pager" "diff" "--ext-diff")
-                          "wt-big" repo 'default 'unified nil nil t)
+                          "wt-big" repo 'default :auto-open t)
             (omnidiff-test--wait-request buf))
           (should-not workers-launched)
           (should-not (cl-some (lambda (p) (string-suffix-p "wt-big.txt" p)) read-paths))
@@ -2165,7 +2118,7 @@ with zipfile.ZipFile(sys.argv[2], 'w') as zf:
                        (push path read-paths)
                        (apply orig-read path args))))
             (omnidiff-run buf2 '("git" "--no-pager" "diff" "--ext-diff")
-                          "ita-big" repo 'default 'unified nil nil t)
+                          "ita-big" repo 'default :auto-open t)
             (omnidiff-test--wait-request buf2))
           (should-not workers-launched)
           (should-not (cl-some (lambda (p) (string-suffix-p "ita-big.txt" p)) read-paths))
@@ -2189,7 +2142,7 @@ with zipfile.ZipFile(sys.argv[2], 'w') as zf:
       (omnidiff-test--git repo "commit" "-q" "-am" "top-non-empty")
       (let ((buf (generate-new-buffer " *omnidiff-trailing-empty-rev*")))
         (omnidiff-run buf '("git" "--no-pager" "show" "--ext-diff" "HEAD~2..HEAD")
-                      "show range" repo 'default 'unified)
+                      "show range" repo 'default)
         (omnidiff-test--wait-request buf)
         (with-current-buffer buf
           (should (= (length (omnidiff-diff-files omnidiff--diff)) 2))

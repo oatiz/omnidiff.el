@@ -3,19 +3,16 @@
 ;; Copyright (C) 2026 oatiz | GPL-3.0-or-later | https://github.com/oatiz/omnidiff.el
 
 ;;; Commentary:
-;; Visual inline image comparison for `omnidiff-mode': 2-up, stacked, swipe,
-;; pixel diffs (ImageMagick/SVG), onion skin, blink peek, region loupe, LFS.
+;; Compare images inline in `omnidiff-mode' with side-by-side, swipe, or
+;; pixel diff.  Onion skin and blink are also available as commands.
 
 ;;; Code:
 
 (require 'cl-lib) (require 'image) (require 'subr-x)
-(require 'omnidiff-engine) (require 'omnidiff-theme) (require 'transient)
-(defvar omnidiff--repo-dir) (defvar omnidiff--layout) (defvar omnidiff--command)
-(defvar omnidiff-default-layout) (defvar omnidiff--sbs-resize-timer)
+(require 'omnidiff-media) (require 'omnidiff-theme) (require 'transient)
+(defvar omnidiff--repo-dir) (defvar omnidiff--command)
 (declare-function image-size "image.c" (spec &optional pixels frame))
 (declare-function omnidiff-toggle-fold "omnidiff" ())
-(declare-function omnidiff-cycle-layout "omnidiff" (&optional reset-pinned-p))
-(declare-function omnidiff-open-in-tui "omnidiff" ())
 
 (eval-when-compile
   (defmacro oi--defaccs (&rest pairs)
@@ -52,17 +49,14 @@
 
 (oi--defcustoms
  (omnidiff-image-enabled t 'boolean "Enable inline visual image diffs in GUI frames.")
- (omnidiff-image-unified-mode 'swipe '(choice (const swipe) (const side-by-side) (const diff) (const onion) (const blink) (const stacked))
-  "Visual mode for modified images in `unified' layout.")
+ (omnidiff-image-default-mode 'swipe '(choice (const side-by-side) (const swipe) (const diff))
+  "Initial image comparison mode.  Fall back to side-by-side when unavailable.")
  (omnidiff-image-diff-style 'spotlight-sbs '(choice (const spotlight-sbs) (const spotlight) (const mask) (const delta))
-  "Visual style for `4:diff' pixel comparison.")
+  "Visual style for `3:diff' pixel comparison.")
  (omnidiff-image-diff-gain 4.0 'number "Default amplification factor for SVG difference preview.")
  (omnidiff-image-diff-fuzz 0 'natnum "Default percentage fuzz tolerance for ImageMagick `compare'.")
  (omnidiff-image-backdrop 'auto '(choice (const auto) (const checker) (const light) (const dark) (const none))
   "Default backdrop behind inline image previews.")
- (omnidiff-image-preview-svg t 'boolean "Render collapsible visual preview above `.svg' XML diffs.")
- (omnidiff-image-max-bytes (* 16 1024 1024) 'natnum "Max compressed byte size auto-loaded per side.")
- (omnidiff-image-auto-load-limit 12 'natnum "Max image cards auto-loaded inline per diff buffer.")
  (omnidiff-image-max-height 0.65 '(choice float integer) "Max image height in pixels (int) or window ratio (float).")
  (omnidiff-image-external-viewer nil '(choice (const nil) string (repeat string)) "Command string or argv list for external image viewer."))
 
@@ -70,7 +64,7 @@
 
 (cl-defstruct (omnidiff-image--state (:copier nil))
   "Per-file interactive display state for an image diff card."
-  mode (mode-pinned nil :type boolean) prev-mode swipe (opacity 0.5 :type float)
+  mode prev-mode swipe (opacity 0.5 :type float)
   diff-gain diff-fuzz diff-style zoom backdrop (blink-side 'after :type symbol)
   (show-regions nil :type boolean) (tty-hide-regions nil :type boolean)
   (region-idx 0 :type integer) (expand-identical nil :type boolean)
@@ -104,8 +98,7 @@
 (defvar-keymap omnidiff-image-header-map
   :doc "Keymap for image file/hunk headers (keeps horizontal motion free)."
   "i" #'omnidiff-image-cycle-mode "b" #'omnidiff-image-toggle-side "1" #'omnidiff-image-mode-side-by-side
-  "2" #'omnidiff-image-mode-stacked "3" #'omnidiff-image-mode-swipe "4" #'omnidiff-image-mode-diff
-  "5" #'omnidiff-image-mode-onion "6" #'omnidiff-image-mode-blink "DEL" #'omnidiff-image-return-from-peek
+  "2" #'omnidiff-image-mode-swipe "3" #'omnidiff-image-mode-diff "DEL" #'omnidiff-image-return-from-peek
   "<backspace>" #'omnidiff-image-return-from-peek "=" #'omnidiff-image-adjust-reset "+" #'omnidiff-image-zoom-in
   "-" #'omnidiff-image-zoom-out "0" #'omnidiff-image-zoom-reset "t" #'omnidiff-image-cycle-backdrop
   "s" #'omnidiff-image-cycle-diff-style "r" #'omnidiff-image-toggle-regions ">" #'omnidiff-image-next-region
@@ -183,11 +176,6 @@
       (dolist (f files) (puthash (omnidiff-image--card-key f) t live))
       (maphash (lambda (k _) (unless (gethash k live) (push k stale))) omnidiff-image--states)
       (dolist (k stale) (remhash k omnidiff-image--states)))))
-(defun omnidiff-image-reset-layout-overrides (&optional force-p)
-  "Clear per-card mode overrides; keep pinned modes unless FORCE-P."
-  (when omnidiff-image--states
-    (maphash (lambda (_ st) (when (or force-p (not (oi--st st mode-pinned))) (oi--set st mode nil mode-pinned nil prev-mode nil)))
-             omnidiff-image--states)))
 (defun omnidiff-image-begin-render ()
   "Reset per-render counters before rendering a buffer."
   (oi--caches) (oi--stop-timer) (setq oi--auto-count 0 oi--last-vp-w (car (oi--vp))))
@@ -201,24 +189,12 @@
 
 ;;; Picture detection, metadata, type detection & SVG dimensions
 
-(defun oi--svg-p (p) (and (stringp p) (let ((case-fold-search t)) (string-match-p "\\.svg\\'" p))))
 (defun oi--int (n)
   (let ((s (number-to-string n))) (while (string-match "\\`\\([0-9]+\\)\\([0-9]\\{3\\}\\)\\(?:,\\|\\'\\)" s) (setq s (replace-match "\\1,\\2" t nil s))) s))
 (defun oi--dim (w h kind dw)
   (let* ((base (pcase kind ('unknown "size unknown") ('viewbox (format "viewBox %d×%d" (round w) (round h))) (_ (format "%d×%d" (round w) (round h)))))
          (pct (when (and (not (eq kind 'unknown)) (> w 0) dw (> dw 0)) (round (* 100.0 (/ (float dw) w))))))
     (if (and pct (>= (abs (- pct 100)) 2)) (format "%s (%d%%)" base pct) base)))
-(defun omnidiff-image-path-looks-visual-p (path)
-  "Return non-nil when PATH has a common raster or SVG image extension."
-  (and (stringp path) (let ((case-fold-search t)) (string-match-p "\\.\\(?:png\\|jpe?g\\|gif\\|webp\\|tiff?\\|bmp\\|ico\\|heic\\|avif\\|svg\\)\\'" path))))
-(defun omnidiff-image-file-picture (file)
-  "Return `omnidiff-picture' for FILE, or synthetic SVG preview, or nil."
-  (or (omnidiff-engine-file-picture file)
-      (when (and omnidiff-image-preview-svg (or (oi--svg-p (oi--f file target-path)) (oi--svg-p (oi--f file path))))
-        (let ((st (oi--f file status)))
-          (make-omnidiff-picture :before (unless (eq st 'added) (make-omnidiff-picture-info :format "SVG"))
-                                 :after (unless (eq st 'deleted) (make-omnidiff-picture-info :format "SVG"))
-                                 :comparison (if (memq st '(added deleted)) 'one-sided 'svg) :svg-p t)))))
 (defun omnidiff-image-header-stats (file)
   "Return propertized stat fragments for FILE's header, or nil."
   (when-let* ((pic (omnidiff-engine-file-picture file)) ((not (oi--pic pic svg-p))))
@@ -303,11 +279,6 @@
   (pcase-let* ((`(,oid ,disk _ ,abs) (oi--side file side dir)) (vd (oi--disk-p disk)) (p (cond (vd (expand-file-name vd)) ((eq side 'after) abs))))
     (cond (oid (cons 'oid oid))
           (p (let ((a (file-attributes (if vd (file-truename p) p)))) (list 'file p (and a (file-attribute-modification-time a)) (and a (file-attribute-size a))))))))
-(defun omnidiff-image-lfs-pointer-p (bytes)
-  "Return non-nil when unibyte string BYTES looks like a Git LFS pointer."
-  (and (stringp bytes) (< (length bytes) 512)
-       (or (string-prefix-p "version https://git-lfs.github.com/spec/v1\n" bytes)
-           (string-prefix-p "version https://git-lfs.github.com/spec/v1\r\n" bytes))))
 (defun omnidiff-image--lfs-pointer-declared-size (raw)
   "Return declared integer byte size from Git LFS pointer RAW, or nil."
   (when (and (stringp raw) (let ((case-fold-search nil)) (string-match "^size \\([0-9]+\\)\r?$" raw))) (string-to-number (match-string 1 raw))))
@@ -545,7 +516,8 @@
                                                               (if res (omnidiff-image--put-magick-cache card-key diff-key res)
                                                                 (puthash diff-key 'failed omnidiff-image--magick-cache)))
                                                             (when-let* ((card-ov) ((overlay-buffer card-ov)) (st (oi--st-for (oi--ov-f card-ov)))
-                                                                        ((eq (oi--mode st t) 'diff)) ((eq (oi--dstyles t st) expected-style))
+                                                                        ((eq (or (oi--st st mode) omnidiff-image-default-mode) 'diff))
+                                                                        ((eq (oi--dstyles t st) expected-style))
                                                                         ((eql (or (oi--st st diff-fuzz) omnidiff-image-diff-fuzz) expected-fuzz)))
                                                               (oi--rr card-ov nil))))))) (rm)))))))
         (error (setq omnidiff-image--workers (delq entry omnidiff-image--workers)) (puthash diff-key 'failed omnidiff-image--magick-cache) (rm))))))
@@ -587,10 +559,18 @@
 
 ;;; Mode resolution, toolbar, region loupe & TTY summary
 
-(defun oi--mode (st compat)
-  (let* ((lay (or (and (boundp 'omnidiff--layout) omnidiff--layout) (and (boundp 'omnidiff-default-layout) omnidiff-default-layout) 'unified))
-         (m (or (oi--st st mode) (pcase lay ('side-by-side 'side-by-side) ('stacked 'stacked) (_ omnidiff-image-unified-mode)))))
-    (if (and (memq m '(swipe diff onion)) (not compat)) 'side-by-side m)))
+(defun oi--mode-available-p (ctx mode)
+  "Check MODE in CTX, including the two command-only comparisons."
+  (pcase mode
+    ('onion (and (oi--ctx ctx compat) (oi--ctx ctx svg-embed-p)))
+    ('blink (eq (oi--ctx ctx status) 'dual))
+    (_ (memq mode (oi--ctx ctx avail-modes)))))
+(defun oi--mode (ctx)
+  "Return the effective comparison mode for a pair in CTX."
+  (let ((mode (oi--st (oi--ctx ctx state) mode)))
+    (cond ((oi--mode-available-p ctx mode) mode)
+          ((memq omnidiff-image-default-mode (oi--ctx ctx avail-modes)) omnidiff-image-default-mode)
+          (t 'side-by-side))))
 (defun oi--rdims (pic bw bh aw ah)
   (let ((sc (and pic (eq (oi--pic pic comparison) 'resized-scaled) (> bw 0) (> bh 0) (> aw 0) (> ah 0))))
     (cons (max 1 (round (if sc (min bw aw) (max bw aw)))) (max 1 (round (if sc (min bh ah) (max bh ah)))))))
@@ -609,15 +589,15 @@
 (defun oi--toolbar (active avail st &optional frags pic img-w)
   (cl-flet ((chip (m act)
               (let ((lbl (pcase m
-                           ('side-by-side "1:2-up") ('stacked "2:stack") ('diff "4:diff")
-                           ('swipe (if act (format "3:swipe %d%%" (round (* 100.0 (oi--swipe-v st pic img-w)))) "3:swipe"))
-                           ('onion (if act (format "5:onion %d%%" (round (* 100.0 (oi--st st opacity)))) "5:onion"))
-                           ('blink (if act (format "6:blink (%s)" (if (eq (oi--st st blink-side) 'before) "old" "new")) "6:blink")) (_ (symbol-name m)))))
+                           ('side-by-side "1:2-up") ('diff "3:diff")
+                           ('swipe (if act (format "2:swipe %d%%" (round (* 100.0 (oi--swipe-v st pic img-w)))) "2:swipe")))))
                 (oi--btn (concat " " lbl " ") (if act 'act 'inact) (lambda () (omnidiff-image-set-mode m)) (format "Switch image diff view to %s" m)))))
     (let* ((ws (or (get-buffer-window-list (current-buffer) nil t) (list (selected-window))))
            (cols (cl-reduce #'min (mapcar (lambda (w) (or (and w (window-body-width w)) 100)) ws))) (fs (delq nil frags)))
       (insert (oi--p "  " 'bar)
-              (if (< cols 66) (concat (chip active t) (oi--p " (i)" 'bar)) (mapconcat (lambda (m) (chip m (eq m active))) avail (oi--p " " 'bar)))
+              (cond ((>= cols 66) (mapconcat (lambda (m) (chip m (eq m active))) avail (oi--p " " 'bar)))
+                    ((memq active avail) (concat (chip active t) (oi--p " (i)" 'bar)))
+                    (t (oi--btn " i:compare " 'inact #'omnidiff-image-cycle-mode)))
               (if fs (concat (oi--p "  ·  " 'bar) (mapconcat #'identity fs (oi--p " · " 'bar))) "") (oi--p "\n" 'bar)))))
 (defun oi--img-span (img &optional fb extra)
   (if img (apply #'propertize " " 'display img 'face (oi--frame) 'rear-nonsticky (if extra '(display face keymap) '(display face)) 'cursor-intangible t extra)
@@ -639,42 +619,39 @@
 
 ;;; Visual mode renderers & card assembly
 
-(defun oi--two-up (ctx avail-w max-h regs ridx stacked &optional spot)
+(defun oi--two-up (ctx avail-w max-h regs ridx &optional spot)
   (oi--with-ctx ctx (pic state card-key svg-p backdrop bw bh b-kind aw ah a-kind)
     (pcase-let* ((sp (and (not spot) svg-p)) (zoom (oi--st state zoom)) (`(,rw . ,rh) (oi--rdims pic bw bh aw ah))
-                 (pw (if stacked avail-w (/ (- avail-w 32) 2))) (ph (if stacked (max 220 (round (* 0.65 max-h))) max-h))
-                 (sh (when (and (not stacked) (null zoom) (not sp) (> bw 0) (> bh 0) (> aw 0) (> ah 0)
+                 (pw (max 1 (/ (- avail-w 32) 2)))
+                 (sh (when (and (null zoom) (not sp) (> bw 0) (> bh 0) (> aw 0) (> ah 0)
                                 (<= (/ (float (max bw aw)) (min bw aw)) 4.0) (<= (/ (float (max bh ah)) (min bh ah)) 4.0))
-                       (min 1.0 (/ (float (max 1 pw)) (max bw aw)) (/ (float (max 1 ph)) (max bh ah)))))
-                 (fit1 (lambda (w h) (if sh (cons (max 1 (round (* w sh))) (max 1 (round (* h sh)))) (oi--fit w h pw ph sp zoom))))
+                       (min 1.0 (/ (float pw) (max bw aw)) (/ (float max-h) (max bh ah)))))
+                 (fit1 (lambda (w h) (if sh (cons (max 1 (round (* w sh))) (max 1 (round (* h sh)))) (oi--fit w h pw max-h sp zoom))))
                  (bf (funcall fit1 bw bh)) (af (funcall fit1 aw ah)) (ex (or sp (and zoom t)))
                  (mk (lambda (side sw sh fit tag bs slot)
                        (if spot (oi--view-img (cons tag (nth 0 spot)) bs 'png "image/png" sw sh (car fit) (cdr fit) ex 0 backdrop regs ridx card-key slot rw rh)
                          (oi--ctx-img ctx side (car fit) (cdr fit) ex 0 regs ridx rw rh))))
                  (bi (funcall mk 'before bw bh bf 'spot-b (nth 1 spot) 'view-before)) (ai (funcall mk 'after aw ah af 'spot-a (nth 2 spot) 'view-after))
-                 (bl (oi--dim bw bh b-kind (car bf))) (al (oi--dim aw ah a-kind (car af))))
-      (if stacked
-          (dolist (p (list (list " BEFORE " 'bef bl bi "[unable to render before]") (list " AFTER  " 'aft al ai "[unable to render after]")))
-            (insert (oi--p "  " 'sbar) (oi--p (nth 0 p) (nth 1 p)) (oi--p (concat " " (nth 2 p) "\n") 'sbar)) (oi--img-blk (nth 3 p) (nth 4 p)))
-        (let* ((gui (oi--gui-p)) (bhdr (concat (oi--p " BEFORE " 'bef) (oi--p (concat " " bl) 'sbar)))
-               (cx (+ (if gui (string-pixel-width "  ") 16) (max (car bf) (min pw (max (if gui (string-pixel-width bhdr) (* (length bhdr) 8)) 120))) 12))
-               (div (oi--divider 'pane (max (cdr bf) (cdr af)))))
-          (insert (oi--p "  " 'sbar) bhdr (oi--p " " 'sbar 'display `(space :align-to (,cx))) (oi--p " │ " 'sbar)
-                  (oi--p " AFTER  " 'aft) (oi--p (concat " " al "\n") 'sbar) oi--sp oi--ind (oi--img-span bi "[unable to render before]")
-                  (propertize " " 'display `(space :align-to (,cx)) 'cursor-intangible t)
-                  (if div (propertize " " 'display div 'rear-nonsticky '(display) 'cursor-intangible t) (oi--p " │ " 'omnidiff-lineno 'cursor-intangible t))
-                  (oi--img-span ai "[unable to render after]") "\n" oi--sp))))))
-(defun oi--diff-card (ctx avail-w max-h pw mode avail extras regs ridx card-ov)
-  (oi--with-ctx ctx (pic state card-key svg-p backdrop b-key b-bytes b-type b-mime a-key a-bytes a-type a-mime bw bh aw ah magick-p)
+                 (bl (when (>= pw 160) (oi--dim bw bh b-kind (car bf)))) (al (when (>= pw 160) (oi--dim aw ah a-kind (car af))))
+                 (gui (oi--gui-p)) (bhdr (concat (oi--p " BEFORE " 'bef) (oi--p (concat " " bl) 'sbar)))
+                 (cx (+ (if gui (string-pixel-width "  ") 16) (max (car bf) (min pw (max (if gui (string-pixel-width bhdr) (* (length bhdr) 8)) 120))) 12))
+                 (div (oi--divider 'pane (max (cdr bf) (cdr af)))))
+      (insert (oi--p "  " 'sbar) bhdr (oi--p " " 'sbar 'display `(space :align-to (,cx))) (oi--p " │ " 'sbar)
+              (oi--p " AFTER  " 'aft) (oi--p (concat " " al "\n") 'sbar) oi--sp oi--ind (oi--img-span bi "[unable to render before]")
+              (propertize " " 'display `(space :align-to (,cx)) 'cursor-intangible t)
+              (if div (propertize " " 'display div 'rear-nonsticky '(display) 'cursor-intangible t) (oi--p " │ " 'omnidiff-lineno 'cursor-intangible t))
+              (oi--img-span ai "[unable to render after]") "\n" oi--sp))))
+(defun oi--diff-card (ctx avail-w max-h extras regs ridx card-ov)
+  (oi--with-ctx ctx (pic state card-key svg-p backdrop b-key b-bytes b-type b-mime a-key a-bytes a-type a-mime bw bh aw ah magick-p avail-modes)
     (pcase-let* ((sw (max 1 (round (max bw aw)))) (sh (max 1 (round (max bh ah)))) (`(,rw . ,rh) (oi--rdims pic bw bh aw ah))
                  (zoom (oi--st state zoom)) (`(,dw . ,dh) (oi--fit sw sh avail-w max-h svg-p zoom)) (dark (oi--hex 'dark)) (hi (oi--hex 'diff))
                  (fuzz (or (oi--st state diff-fuzz) omnidiff-image-diff-fuzz)) (gain (or (oi--st state diff-gain) omnidiff-image-diff-gain))
                  (cyc (> (length (oi--dstyles magick-p)) 1)) (style (oi--dstyles magick-p state))
                  (ft (if (> fuzz 0) (format " · fuzz %d%%" fuzz) "")) (sh-h (if cyc " (s)" ""))
-                 (tb (lambda (leg &optional extra)
-                       (oi--toolbar mode avail state
-                                    (append (list (if cyc (oi--btn leg 'bar #'omnidiff-image-cycle-diff-style "Click or press `s' to cycle diff style")
-                                                    (oi--p leg 'bar))) extra extras) pic rw)))
+                 (tb (lambda (leg)
+                       (oi--toolbar 'diff avail-modes state
+                                    (cons (if cyc (oi--btn leg 'bar #'omnidiff-image-cycle-diff-style "Click or press `s' to cycle diff style")
+                                            (oi--p leg 'bar)) extras) pic rw)))
                  (delta (lambda (pend)
                           (let ((img (omnidiff-image--build-svg-delta-desc card-key b-key b-bytes b-mime a-key a-bytes a-mime dw dh gain regs ridx rw rh hi))
                                 (sc (if (eq (oi--pic pic comparison) 'resized-scaled) " · scaled" "")))
@@ -686,9 +663,8 @@
                (ready (if (eq style 'spotlight-sbs) (and (consp c) (stringp (car c)) (> (length (car c)) 0) (stringp (cdr c)) (> (length (cdr c)) 0))
                         (and (stringp c) (> (length c) 0)))))
           (cond ((and ready (eq style 'spotlight-sbs))
-                 (let ((nar (< pw 160)))
-                   (funcall tb (format "spotlight 2-up%s%s" ft sh-h) (when nar (list (oi--p "narrow window" 'bar))))
-                   (oi--two-up ctx avail-w max-h regs ridx nar (list dk (car c) (cdr c)))))
+                 (funcall tb (format "spotlight 2-up%s%s" ft sh-h))
+                 (oi--two-up ctx avail-w max-h regs ridx (list dk (car c) (cdr c))))
                 (ready (let ((spot (eq style 'spotlight)))
                          (funcall tb (format "%s%s%s" (if spot "spotlight" "mask (magick") ft (if spot sh-h (concat ")" sh-h))))
                          (oi--img-blk (oi--view-img dk c 'png "image/png" sw sh dw dh (and zoom t) 'center (if spot backdrop 'none) regs ridx card-key 'view-diff rw rh)
@@ -741,22 +717,21 @@
             (insert (oi--p "  " 'bar) (oi--p " IDENTICAL " 'act) (oi--p (format "  no pixel changed%s · %s  ·  " (or sz "") (oi--dim aw ah a-kind (car fit))) 'bar)
                     (oi--btn " i:compare " 'inact #'omnidiff-image-cycle-mode "Expand full comparison modes") (oi--p "\n" 'bar))
             (oi--img-blk (oi--ctx-img ctx 'after (car fit) (cdr fit) (or svg-p (and zoom t)) 'center)))
-        (let* ((req (oi--mode state compat)) (pw (/ (- avail-w 32) 2)) (nar (and (eq req 'side-by-side) (< pw 160)))
-               (mode (let ((m (if nar 'stacked req))) (if (memq m avail-modes) m (car avail-modes)))) (bd (oi--st state backdrop)) (rc (oi--pic pic region-count))
+        (let* ((mode (oi--mode ctx)) (bd (oi--st state backdrop)) (rc (oi--pic pic region-count))
                (extras (delq nil (list (when zoom (oi--p (format "%d%%" (round (* 100.0 zoom))) 'bar))
                                        (when (and bd (not (eq bd 'auto)))
                                          (oi--p (format "[%s]" (or (alist-get backdrop '((checker . "chk") (light . "lt") (dark . "dk"))) "raw")) 'bar))
                                        (when (> rc 0) (oi--p (format "r:%s" (oi--int rc)) (if show-r 'act 'bar)))))))
           (pcase mode
-            ((or 'side-by-side 'stacked)
-             (oi--toolbar mode avail-modes state (append (when nar (list (oi--p "narrow window" 'bar))) extras) pic rw)
-             (oi--two-up ctx avail-w max-h regs ridx (eq mode 'stacked)))
+            ('side-by-side
+             (oi--toolbar mode avail-modes state extras pic rw)
+             (oi--two-up ctx avail-w max-h regs ridx))
             ('blink
              (let* ((bp (eq (oi--st state blink-side) 'before)) (w (if bp bw aw)) (h (if bp bh ah))
                     (fit (oi--fit (if compat (max bw aw) w) (if compat (max bh ah) h) avail-w max-h svg-p zoom)))
                (oi--toolbar mode avail-modes state
                             (append (list (oi--p (if bp " BEFORE " " AFTER  ") (if bp 'bef 'aft)) (oi--p (oi--dim w h (if bp b-kind a-kind) (car fit)) 'bar)
-                                          (when (oi--st state prev-mode) (oi--p "DEL back" 'bar))) extras) pic rw)
+                                          (oi--p (if (oi--st state prev-mode) "DEL back" "b:flip") 'bar)) extras) pic rw)
                (oi--img-blk (oi--ctx-img ctx (if bp 'before 'after) (car fit) (cdr fit) (or compat svg-p (and zoom t)) 'center regs ridx rw rh)
                             nil (list 'keymap (oi--cmap #'omnidiff-image-toggle-side) 'mouse-face nil 'help-echo "Click or press b to flip BEFORE/AFTER"))))
             ('swipe
@@ -780,12 +755,12 @@
             ('onion
              (pcase-let* ((op (max 0.0 (min 1.0 (oi--st state opacity)))) (dark (oi--hex 'dark))
                           (`(,dw . ,dh) (oi--fit (max 1 (round (max bw aw))) (max 1 (round (max bh ah))) avail-w max-h svg-p zoom)))
-               (oi--toolbar mode avail-modes state (cons (oi--p "BEFORE ◀ AFTER ▶" 'bar) extras) pic rw)
+               (oi--toolbar mode avail-modes state (cons (oi--p (format "onion %d%% · BEFORE ◀ AFTER ▶" (round (* 100.0 op))) 'act) extras) pic rw)
                (oi--img-blk (oi--slot card-key 'onion (list 'onion b-key a-key dw dh op backdrop dark (oi--rk regs ridx rw rh))
                                       (lambda () (create-image (omnidiff-image--build-svg-onion b-key b-bytes b-mime a-key a-bytes a-mime dw dh op backdrop dark regs ridx rw rh)
                                                                'svg t :scale 1 :ascent 'center)))
                             "[unable to render onion-skin view]")))
-            ('diff (oi--diff-card ctx avail-w max-h pw mode avail-modes extras regs ridx card-ov)))))
+            ('diff (oi--diff-card ctx avail-w max-h extras regs ridx card-ov)))))
       (when show-r (when regs (oi--loupe ctx rw rh avail-w)) (oi--regions pic "  " ridx t)))))
 (defun oi--resolve (file pic state &optional init-p)
   (let* ((dir (oi--dir)) (ck (omnidiff-image--card-key file)) (svg-p (oi--pic pic svg-p)) (gui (and omnidiff-image-enabled (oi--gui-p)))
@@ -835,8 +810,7 @@
            :dual-expected (and (not (memq (oi--f file status) '(added deleted))) (or (oi--pic pic before) (oi--f file old-oid) (oi--f file before-disk-path))
                                (or (oi--pic pic after) (oi--f file new-oid) (oi--f file after-disk-path)))
            :bw bw :bh bh :b-kind (nth 2 bd) :aw aw :ah ah :a-kind (nth 2 ad) :compat compat :svg-embed-p se :magick-p mp
-           :avail-modes (when dual (delq nil (list 'side-by-side 'stacked (when compat 'swipe)
-                                                   (when (and compat (or se mp)) 'diff) (when (and compat se) 'onion) 'blink)))))))))
+           :avail-modes (when dual (delq nil (list 'side-by-side (when compat 'swipe) (when (and compat (or se mp)) 'diff))))))))))
 (defun oi--insert-card (file pic state card-ov &optional init-p)
   (pcase-let* ((ctx (oi--resolve file pic state init-p)) (`(,avail-w . ,max-h) (oi--vp)))
     (oi--with-ctx ctx (status svg-p force-p dual-expected b-lfs a-lfs bw bh b-kind aw ah a-kind)
@@ -917,15 +891,12 @@
         (when rel (let ((tgt (min (max (overlay-start card-ov) (+ (overlay-start card-ov) rel)) (max (overlay-start card-ov) (1- (overlay-end card-ov))))))
                     (goto-char (if (get-text-property tgt 'cursor-intangible) (overlay-start card-ov) tgt))))
         (when (and win ws) (set-window-start win ws t))))))
-(defun oi--sbs-p ()
-  (and (eq (or (and (boundp 'omnidiff--layout) omnidiff--layout) (and (boundp 'omnidiff-default-layout) omnidiff-default-layout)) 'side-by-side)
-       (boundp 'omnidiff--sbs-resize-timer) (timerp omnidiff--sbs-resize-timer)))
 (defun oi--reflow (buf &optional theme-p)
   (when (buffer-live-p buf)
     (with-current-buffer buf
       (unless theme-p (setq omnidiff-image--resize-timer nil))
       (let ((wins (get-buffer-window-list buf nil t)) (cw (car (oi--vp))) (rev (omnidiff-theme-revision)))
-        (when (and omnidiff-image-enabled (oi--gui-p) (or theme-p (and wins (not (oi--sbs-p)))))
+        (when (and omnidiff-image-enabled (oi--gui-p) (or theme-p wins))
           (when wins (setq oi--last-vp-w cw))
           (dolist (ov (save-restriction (widen) (cl-remove-if-not (lambda (o) (overlay-get o 'omnidiff-image-ov)) (overlays-in (point-min) (point-max)))))
             (when-let* (((overlay-buffer ov)) (f (oi--ov-f ov)) ((not (oi--st (oi--st-for f) deferred)))
@@ -934,10 +905,9 @@
 (defun omnidiff-image-on-window-resize (&optional _frame-or-win)
   "Debounced `window-size-change-functions' handler reflowing image cards."
   (when (and (derived-mode-p 'omnidiff-mode) omnidiff-image-enabled (oi--gui-p))
-    (if (oi--sbs-p) (oi--stop-timer)
-      (let ((cw (car (oi--vp))))
-        (when (or (null oi--last-vp-w) (> (abs (- cw oi--last-vp-w)) 24))
-          (oi--stop-timer) (setq omnidiff-image--resize-timer (run-with-idle-timer 0.15 nil #'oi--reflow (current-buffer))))))))
+    (let ((cw (car (oi--vp))))
+      (when (or (null oi--last-vp-w) (> (abs (- cw oi--last-vp-w)) 24))
+        (oi--stop-timer) (setq omnidiff-image--resize-timer (run-with-idle-timer 0.15 nil #'oi--reflow (current-buffer)))))))
 (defun omnidiff-image-on-theme-change ()
   "Invalidate theme-sensitive image caches and refresh all image cards."
   (dolist (buf (buffer-list))
@@ -956,27 +926,27 @@
   (let* ((ov (oi--ov)) (f (oi--ov-f ov)) (ctx (oi--resolve f (oi--ov-p ov) (oi--st-for f) nil)))
     (unless no-guard (when-let* ((m (oi--status-msg (oi--ctx ctx status) dual-p dual-msg))) (user-error "%s" m))) (cons ov ctx)))
 (defun omnidiff-image--card-capabilities (card-ov)
-  "Return plist describing dual-sided availability, modes, and diff backend."
+  "Return a plist of image dimensions, numbered modes, and diff capabilities."
   (let* ((f (oi--ov-f card-ov)) (c (oi--resolve f (oi--ov-p card-ov) (oi--st-for f) nil)))
     (oi--with-ctx c (status compat magick-p bw bh aw ah avail-modes)
       (list :status status :dual (eq status 'dual) :compat compat :magick magick-p :bw bw :bh bh :aw aw :ah ah :modes avail-modes))))
 (defun omnidiff-image-set-mode (mode)
   "Switch the image diff card at point to MODE."
   (pcase-let ((`(,ov . ,ctx) (oi--card-ctx t)))
-    (unless (memq mode (oi--ctx ctx avail-modes)) (user-error "Image diff mode `%s' is unavailable for this image pair" mode))
-    (when (eq mode 'diff) (oi--clear-failed)) (oi--set (oi--ctx ctx state) mode mode mode-pinned t prev-mode nil expand-identical t)
+    (unless (oi--mode-available-p ctx mode) (user-error "Image diff mode `%s' is unavailable for this image pair" mode))
+    (when (eq mode 'diff) (oi--clear-failed)) (oi--set (oi--ctx ctx state) mode mode prev-mode nil expand-identical t)
     (oi--rr ov t) (message "Omnidiff image mode: %s" mode)))
 (defun oi--step (cur steps dir &optional eps)
   (let ((e (or eps 0))) (if (> dir 0) (or (cl-find-if (lambda (v) (> v (+ cur e))) steps) (car (last steps)))
                           (or (cl-find-if (lambda (v) (< v (- cur e))) (reverse steps)) (car steps)))))
 (defun oi--adjust (sign &optional fine)
   (pcase-let* ((arrow (memq (event-basic-type last-command-event) '(left right))) (`(,ov . ,ctx) (oi--card-ctx nil nil t)))
-    (oi--with-ctx ctx (pic state status compat magick-p bw bh aw ah)
+    (oi--with-ctx ctx (pic state status magick-p bw bh aw ah)
       (cl-flet ((fb (msg &optional err) (cond (arrow (if (< sign 0) (backward-char 1) (forward-char 1))) (err (user-error "%s" msg)) (t (message "%s" msg))))
                 (clamp (x) (max 0.0 (min 1.0 (/ (round (* x 100.0)) 100.0)))))
         (if-let* ((m (oi--status-msg status t "Adjustment requires both BEFORE and AFTER images"))) (fb m (memq status '(after-only before-only)))
           (if (oi--ident-p pic state) (fb "Identical image preview; press i to expand comparison modes")
-            (pcase (oi--mode state compat)
+            (pcase (oi--mode ctx)
               ('onion (let ((v (clamp (+ (oi--st state opacity) (* sign (if fine 0.05 0.1))))))
                         (oi--set state opacity v) (oi--rr ov t) (message "Omnidiff onion opacity: %d%%" (round (* 100.0 v)))))
               ('swipe (let* ((rw (car (oi--rdims pic (or bw 0) (or bh 0) (or aw 0) (or ah 0))))
@@ -987,7 +957,7 @@
                            (oi--set state diff-gain n) (oi--rr ov t) (message "Omnidiff SVG delta gain: ×%.1f" n))
                        (let ((n (oi--step (or (oi--st state diff-fuzz) omnidiff-image-diff-fuzz) '(0 1 2 5 10 20) sign)))
                          (oi--clear-failed) (oi--set state diff-fuzz n) (oi--rr ov t) (message "Omnidiff diff fuzz: %d%%" n))))
-              (cur (fb (format "Mode `%s' has no adjustable parameter (3:swipe, 5:onion, 4:diff)" cur))))))))))
+              (cur (fb (format "Mode `%s' has no adjustable parameter" cur))))))))))
 (defun oi--zoom (dir)
   (pcase-let* ((`(,ov . ,ctx) (oi--card-ctx)) (pic (oi--ctx ctx pic)) (st (oi--ctx ctx state))
                (cur (or (oi--st st zoom)
@@ -1017,27 +987,26 @@
       (message "Region %d/%d: %d×%d at (%d, %d)" (1+ i) (length regs) (oi--pr r width) (oi--pr r height) (oi--pr r x) (oi--pr r y)))))
 (oi--defcmds
  (mode-side-by-side () "Switch card to side-by-side mode." nil (omnidiff-image-set-mode 'side-by-side))
- (mode-stacked () "Switch card to stacked vertical mode." nil (omnidiff-image-set-mode 'stacked))
  (mode-swipe () "Switch card to swipe split-curtain mode." nil (omnidiff-image-set-mode 'swipe))
  (mode-diff () "Switch card to pixel-difference mode." nil (omnidiff-image-set-mode 'diff))
  (mode-onion () "Switch card to onion-skin overlay mode." nil (omnidiff-image-set-mode 'onion))
  (mode-blink () "Switch card to blink A/B toggle mode." nil (omnidiff-image-set-mode 'blink))
- (cycle-mode () "Cycle visual comparison mode on the image diff card at point." nil
-  (pcase-let* ((`(,ov . ,ctx) (oi--card-ctx t)) (st (oi--ctx ctx state)) (av (oi--ctx ctx avail-modes)) (compat (oi--ctx ctx compat)))
+ (cycle-mode () "Cycle through available side-by-side, swipe, and pixel diff views." nil
+  (pcase-let* ((`(,ov . ,ctx) (oi--card-ctx t)) (st (oi--ctx ctx state)) (av (oi--ctx ctx avail-modes)))
     (if (oi--ident-p (oi--ctx ctx pic) st)
-        (progn (oi--set st expand-identical t) (oi--rr ov t) (message "Omnidiff image mode: %s" (oi--mode st compat)))
-      (omnidiff-image-set-mode (or (cadr (memq (oi--mode st compat) av)) (car av))))))
- (cycle-diff-style () "Cycle `4:diff' visual style (spotlight 2-up / spotlight / mask / delta)." nil
+        (progn (oi--set st expand-identical t) (oi--rr ov t) (message "Omnidiff image mode: %s" (oi--mode ctx)))
+      (omnidiff-image-set-mode (or (cadr (memq (oi--mode ctx) av)) (car av))))))
+ (cycle-diff-style () "Cycle `3:diff' visual style (spotlight 2-up / spotlight / mask / delta)." nil
   (pcase-let* ((`(,ov . ,ctx) (oi--card-ctx t "Pixel diff styles require both BEFORE and AFTER images"))
                (st (oi--ctx ctx state)) (mp (oi--ctx ctx magick-p)) (styles (oi--dstyles mp)))
     (unless (memq 'diff (oi--ctx ctx avail-modes)) (user-error "Pixel diff mode is unavailable for this image pair")) (oi--clear-failed)
     (let* ((cur (oi--dstyles mp st))
-           (next (if (and (eq (oi--mode st (oi--ctx ctx compat)) 'diff) (> (length styles) 1)) (or (cadr (memq cur styles)) (car styles)) cur)))
-      (oi--set st mode 'diff mode-pinned t prev-mode nil expand-identical t diff-style next) (oi--rr ov t)
+           (next (if (and (eq (oi--mode ctx) 'diff) (> (length styles) 1)) (or (cadr (memq cur styles)) (car styles)) cur)))
+      (oi--set st mode 'diff prev-mode nil expand-identical t diff-style next) (oi--rr ov t)
       (message "Omnidiff diff style: %s" (pcase next ('spotlight-sbs "spotlight 2-up (side-by-side)") ('spotlight "spotlight (single)")
                                                 ('mask "pixel mask (magick compare)") ('delta "SVG RGB+alpha delta") (_ (symbol-name next)))))))
  (toggle-side () "Flip between BEFORE and AFTER in place on the current image card." nil
-  (pcase-let* ((`(,ov . ,ctx) (oi--card-ctx t "Cannot flip sides on a single-sided image")) (st (oi--ctx ctx state)) (cur (oi--mode st (oi--ctx ctx compat))))
+  (pcase-let* ((`(,ov . ,ctx) (oi--card-ctx t "Cannot flip sides on a single-sided image")) (st (oi--ctx ctx state)) (cur (oi--mode ctx)))
     (unless (eq cur 'blink) (oi--set st prev-mode cur))
     (oi--set st mode 'blink expand-identical t blink-side (if (eq (oi--st st blink-side) 'before) 'after 'before)) (oi--rr ov t)
     (message "Omnidiff image: %s%s" (upcase (symbol-name (oi--st st blink-side))) (if-let* ((p (oi--st st prev-mode))) (format " (DEL to return to %s)" p) ""))))
@@ -1051,7 +1020,7 @@
  (adjust-reset () "Reset active parameter for swipe (50%), onion (50%), or diff (default)." nil
   (pcase-let* ((`(,ov . ,ctx) (oi--card-ctx t "No adjustable parameter on a single-sided image")) (st (oi--ctx ctx state)))
     (when (oi--ident-p (oi--ctx ctx pic) st) (user-error "Identical image preview; press i to expand comparison modes"))
-    (pcase (oi--mode st (oi--ctx ctx compat))
+    (pcase (oi--mode ctx)
       ('onion (oi--set st opacity 0.5) (oi--rr ov t) (message "Omnidiff onion opacity: 50%%"))
       ('swipe (oi--set st swipe 0.5) (oi--rr ov t) (message "Omnidiff swipe split: 50%%"))
       ('diff (oi--clear-failed) (oi--set st diff-gain nil diff-fuzz nil) (oi--rr ov t) (message "Omnidiff diff parameters reset to default"))
@@ -1179,19 +1148,18 @@
   [:description
    (lambda () (if-let* ((ov (omnidiff-image-card-ov-at)) (f (oi--ov-f ov)) (st (oi--st-for f)))
                   (let ((z (oi--st st zoom)))
-                    (format "OmniDiff Image — %s [%s · zoom:%s · backdrop:%s]" (oi--f f target-path) (or (oi--st st mode) 'auto)
+                    (format "OmniDiff Image — %s [zoom:%s · backdrop:%s]" (oi--f f target-path)
                             (if z (format "%d%%" (round (* 100.0 z))) "fit") (or (oi--st st backdrop) omnidiff-image-backdrop))) "OmniDiff Image"))
-   ["Comparison Mode" ("1" "2-up side-by-side" omnidiff-image-mode-side-by-side) ("2" "Stacked vertical" omnidiff-image-mode-stacked)
-    ("3" "Swipe curtain" omnidiff-image-mode-swipe) ("4" "Pixel diff" omnidiff-image-mode-diff) ("5" "Onion skin" omnidiff-image-mode-onion)
-    ("6" "Blink A/B" omnidiff-image-mode-blink) ("i" "Cycle mode" omnidiff-image-cycle-mode) ("b" "Flip BEFORE / AFTER" omnidiff-image-toggle-side)]
-   ["Inspect & Tune" ("h" "Decrease swipe/onion/diff" omnidiff-image-adjust-decrease) ("l" "Increase swipe/onion/diff" omnidiff-image-adjust-increase)
+   ["Comparison Mode" ("1" "Side-by-side" omnidiff-image-mode-side-by-side) ("2" "Swipe curtain" omnidiff-image-mode-swipe)
+    ("3" "Pixel diff" omnidiff-image-mode-diff) ("i" "Cycle mode" omnidiff-image-cycle-mode) ("b" "Peek before / after" omnidiff-image-toggle-side)]
+   ["Inspect & Tune" ("h" "Decrease parameter" omnidiff-image-adjust-decrease) ("l" "Increase parameter" omnidiff-image-adjust-increase)
     ("=" "Reset parameter" omnidiff-image-adjust-reset) ("+" "Zoom in" omnidiff-image-zoom-in) ("-" "Zoom out" omnidiff-image-zoom-out)
     ("0" "Zoom fit" omnidiff-image-zoom-reset) ("t" "Cycle backdrop" omnidiff-image-cycle-backdrop)
     ("s" "Cycle diff style (spotlight/mask/delta)" omnidiff-image-cycle-diff-style) ("r" "Toggle changed regions & loupe" omnidiff-image-toggle-regions)
     (">" "Next changed region" omnidiff-image-next-region) ("<" "Previous changed region" omnidiff-image-prev-region)]
    ["Open & Buffer" ("o" "Open exact revision in Emacs" omnidiff-image-open-side) ("x" "Open in external viewer" omnidiff-image-open-external)
     ("L" "Force-load deferred card" omnidiff-image-force-load) ("TAB" "Fold / unfold card" omnidiff-toggle-fold)
-    ("v" "Cycle Overview layout" omnidiff-cycle-layout) ("T" "Open in native TUI" omnidiff-open-in-tui) ("q" "Quit viewer" quit-window)]])
+    ("q" "Quit viewer" quit-window)]])
 
 (provide 'omnidiff-image)
 ;;; omnidiff-image.el ends here

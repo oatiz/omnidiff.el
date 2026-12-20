@@ -2,58 +2,46 @@
 ;; Copyright (C) 2026 oatiz | GPL-3.0-or-later | https://github.com/oatiz/omnidiff.el
 ;; Author: oatiz <iamoatiz@gmail.com> | Version: 0.1.0 | Package-Requires: ((emacs "30.1")) | Keywords: vc, diff, tools
 ;;; Commentary:
-;; Native Emacs viewer for `omnidiff --mode json': unified/side-by-side/stacked
-;; layouts, collapsible cards, Dual handoff, container drilldown, and Magit.
+;; Unified file checklist and native Dual source review.  Magit and the
+;; upstream terminal viewer are optional, independently loaded adapters.
 ;;; Code:
 
 (require 'cl-lib)
 (eval-when-compile
   (dolist (p '((om--f . "omnidiff-file-") (om--ef . "omnidiff-engine-file-") (om--pic . "omnidiff-picture-")
                (om--jc . "omnidiff-json-container-") (om--jcm . "omnidiff-json-container-member-")
-               (om--jd . "omnidiff-json-diff-") (om--ds . "omnidiff-dual-session-")))
+               (om--jd . "omnidiff-json-diff-")))
     (let ((pfx (cdr p))) (defalias (car p) (cons 'macro (lambda (o s) (list (intern (concat pfx (symbol-name s))) o))))))
   (defmacro om--reqs (&rest ls) `(progn ,@(mapcar (lambda (l) `(require ',l)) ls)))
-  (defmacro om--decls (&rest gs)
-    `(progn ,@(cl-mapcan (lambda (g) (mapcar (lambda (s) `(declare-function ,(car s) ,(car g) ,(cadr s))) (cdr g))) gs)))
   (defmacro om--defcmds (&rest ss) `(progn ,@(mapcar (lambda (s) `(defun ,(car s) ,(cadr s) ,(nth 2 s) (interactive) ,@(nthcdr 3 s))) ss)))
   (defmacro om--defcustoms (&rest ss)
     `(progn ,@(mapcar (lambda (s) `(defcustom ,(car s) ,(cadr s) ,(nth 2 s) :type ',(nth 3 s) :group 'omnidiff)) ss)))
   (defmacro om--ge (s) `(,(intern (format "omnidiff-git-effective-%s" s))))
   (defmacro om--p (prop &optional pos) `(get-text-property ,(or pos '(point)) ',(intern (format "omnidiff-%s" prop))))
   (defmacro om--ov (ov prop) `(overlay-get ,ov ',(intern (format "omnidiff-%s" prop))))
-  (defmacro om--fcall (fn &rest args) `(when (fboundp ',fn) (,fn ,@args)))
-  (defmacro om--nullp (p) `(string= ,p "/dev/null")) (defmacro om--nonempty (s) `(and (stringp ,s) (not (string-empty-p ,s))))
-  (defmacro om--with-tmpdir (spec &rest body) (let ((d (car spec)) (k (cadr spec)))
-    `(let ((,d (make-temp-file ,(nth 2 spec) t)) ,@(when k (list k)))
-       (unwind-protect (progn ,@body) ,(if k `(unless ,k (om--rm-dirs (list ,d))) `(om--rm-dirs (list ,d)))))))
-  (defmacro om--sbs-ok () '(and (derived-mode-p 'omnidiff-mode) omnidiff--diff (null (omnidiff-git-pending-request))
-                                (eq (or omnidiff--layout omnidiff-default-layout) 'side-by-side))))
-(om--reqs subr-x text-property-search transient omnidiff-theme omnidiff-engine omnidiff-image omnidiff-dual omnidiff-render omnidiff-git)
-(om--decls ("ext:magit-git" (magit-toplevel (&optional directory)) (magit-file-at-point (&optional expand assert))
-  (magit-branch-or-commit-at-point ()) (magit-read-branch-or-commit (prompt &optional secondary-default)))
- ("ext:magit-section" (magit-thing-at-point (type &optional demand)) (magit-section-value-if (type &optional section))
-  (magit-current-section ()) (magit-section-match (condition &optional section)))
- ("ext:magit-diff" (magit-diff-read-range-or-commit (prompt &optional secondary-default mbase))
-  (magit-diff--dwim ()) (magit-diff-arguments (&optional mode)) (magit-diff-hunk-line (section goto-from)))
- ("ext:magit-mode" (magit-refresh ())) ("ext:vterm" (vterm (&optional arg)))
- ("ext:eat" (eat-make (name program &optional startfile &rest switches)) (eat (&optional program arg)))
- ("term" (term-mode ()) (term-exec (buffer name command startfile switches)) (term-char-mode ())))
-(defvar vterm-shell)
+  (defmacro om--nullp (p) `(string= ,p "/dev/null")) (defmacro om--nonempty (s) `(and (stringp ,s) (not (string-empty-p ,s)))))
+
+(defmacro om--with-tmpdir (spec &rest body) (let ((d (car spec)) (k (cadr spec)))
+  `(let ((,d (make-temp-file ,(nth 2 spec) t)) ,@(when k (list k)))
+     (unwind-protect (progn ,@body) ,(if k `(unless ,k (om--rm-dirs (list ,d))) `(om--rm-dirs (list ,d)))))))
+(om--reqs subr-x text-property-search transient omnidiff-theme omnidiff-engine omnidiff-dual omnidiff-render omnidiff-git)
+(declare-function omnidiff-image-cleanup "omnidiff-image" (&optional preserve-states-p))
+(declare-function omnidiff-image-card-ov-at "omnidiff-image" (&optional pos))
+(declare-function omnidiff-image-jump-at-point "omnidiff-image" ())
+(declare-function omnidiff-image-menu "omnidiff-image" ())
+(autoload 'omnidiff-image-open-blob-other-window "omnidiff-image")
+(autoload 'omnidiff-image-make-file-from-paths "omnidiff-image")
+(autoload 'omnidiff-magit "omnidiff-magit" nil t)
+(autoload 'omnidiff-magit-setup "omnidiff-magit" nil t)
+(autoload 'omnidiff-open-in-tui "omnidiff-tui" nil t)
+(autoload 'omnidiff--drilldown-archive-member "omnidiff-container")
+(autoload 'omnidiff--drilldown-pdf-page "omnidiff-container")
 
 ;;; Customization & UI buffer state
-(om--defcustoms (omnidiff-tui-launcher 'auto
-  "Terminal backend used by `omnidiff-open-in-tui'.
-`auto' prefers `eat', then `vterm', then `ansi-term'.  A function is called
-as `(FN ARGV BUFFER-NAME DIR)'; temp files live with its returned buffer or
-else until the caller buffer is killed or Emacs exits."
-  (choice (const :tag "Auto (eat -> vterm -> ansi-term)" auto) (const :tag "Eat" eat)
-          (const :tag "Vterm" vterm) (const :tag "Built-in ansi-term" ansi-term) (function :tag "Custom launcher function")))
+(om--defcustoms
  (omnidiff-line-spacing 0.15 "Buffer-local `line-spacing' used in `omnidiff-mode' buffers." (choice (const :tag "Default" nil) number))
  (omnidiff-archive-extract-max-bytes (* 64 1024 1024) "Max uncompressed bytes extracted per archive member drilldown (0 = none)." natnum))
 (defvar-local omnidiff--owned-tmpdirs nil "Temp dirs owned by this buffer.")
-(defvar-local omnidiff--tui-tmpdirs nil "Temp dirs owned by a TUI or caller.")
-(defvar-local omnidiff--sbs-resize-timer nil "Debounce timer for SBS reflow.")
-(defvar omnidiff--ext-tui-tmpdirs nil "Temp dirs kept for async external TUIs.")
 
 ;;; Navigation, Folding & Multi-file review
 (defun om--jump (prop dir)
@@ -134,35 +122,17 @@ else until the caller buffer is killed or Emacs exits."
     ("RET" "Jump to source / drill member" omnidiff-jump-to-source) ("n" "Next hunk" omnidiff-next-hunk) ("p" "Previous hunk" omnidiff-prev-hunk)
     ("]" "Next file card" omnidiff-next-file) ("[" "Previous file card" omnidiff-prev-file) ("TAB" "Fold / unfold current" omnidiff-toggle-fold)
     ("S-TAB" "Fold / unfold all files" omnidiff-toggle-fold-all) ("F" "Fold / unfold trivial files" omnidiff-toggle-fold-trivial)]
-   ["View & Style" ("v" (lambda () (format "Layout [%s]" (or omnidiff--layout omnidiff-default-layout))) omnidiff-cycle-layout)
-    ("H" (lambda () (format "Highlight [%s]" (omnidiff-render-effective-highlight-style))) omnidiff-cycle-highlight-style)
-    ("c" (lambda () (format "Color scheme [%s]" omnidiff-color-scheme)) omnidiff-cycle-color-scheme)
+   ["View"
     ("w" (lambda () (format "Line wrap [%s]" (if truncate-lines "truncated" "wrapped"))) omnidiff-toggle-wrap)]
    ["Diff Engine & Actions" ("m" (lambda () (format "Preset [%s]" (om--ge preset))) omnidiff-cycle-preset)
     ("W" (lambda () (format "--whole-updates [%s]" (if (om--ge whole-updates) "on" "off"))) omnidiff-toggle-whole-updates)
     ("I" (lambda () (format "--paint-reindent-moves [%s]" (if (om--ge paint-reindent-moves) "on" "off"))) omnidiff-toggle-paint-reindent-moves)
-    ("T" "Open file in native TUI" omnidiff-open-in-tui) ("g" "Refresh diff" omnidiff-refresh) ("q" "Quit viewer" quit-window)]])
+    ("g" "Refresh diff" omnidiff-refresh) ("q" "Quit viewer" quit-window)]])
 (defun om--rm-dirs (dirs) (dolist (d dirs) (when (and (stringp d) (file-directory-p d)) (ignore-errors (delete-directory d t)))))
-(defun om--cleanup-buf () (when (timerp omnidiff--sbs-resize-timer) (cancel-timer omnidiff--sbs-resize-timer)) (setq omnidiff--sbs-resize-timer nil)
-  (omnidiff-git-cancel-request) (omnidiff-image-cleanup) (om--rm-dirs (prog1 omnidiff--owned-tmpdirs (setq omnidiff--owned-tmpdirs nil))))
-(defun om--cleanup-tui () (let ((ds (prog1 omnidiff--tui-tmpdirs (setq omnidiff--tui-tmpdirs nil))))
-  (dolist (d ds) (setq omnidiff--ext-tui-tmpdirs (delete d omnidiff--ext-tui-tmpdirs))) (om--rm-dirs ds)))
-(defun om--cleanup-ext-tui () (om--rm-dirs (prog1 omnidiff--ext-tui-tmpdirs (setq omnidiff--ext-tui-tmpdirs nil))))
-(defun om--rerender (&optional before-fn)
-  (let ((sf (or (om--p file-obj) (om--p file))) (so (om--p old-line)) (sn (om--p new-line)) (ss (om--p side)) (sl (om--p line))
-        (folded (make-hash-table :test #'equal)))
-    (om--each-hdr (lambda (pos) (when-let* ((rel (om--p file pos)) (ov (om--p body-ov pos)))
-                                  (when (and (overlay-buffer ov) (overlay-get ov 'invisible)) (puthash rel t folded)))))
-    (when before-fn (funcall before-fn)) (omnidiff-render-buffer omnidiff--diff folded) (omnidiff--restore-location sf so sn ss sl) (force-mode-line-update)))
-(defun omnidiff--reflow-sbs-buffer (buf)
-  "Re-render cached `side-by-side' Overview BUF for its new window width."
-  (when (buffer-live-p buf) (with-current-buffer buf (setq omnidiff--sbs-resize-timer nil)
-    (when-let* ((_ (om--sbs-ok)) (win (get-buffer-window buf t))) (om--rerender (lambda () (setq omnidiff--last-sbs-width (window-body-width win))))))))
-(defun om--on-resize (&optional _frame-or-win)
-  (when-let* ((_ (om--sbs-ok)) (win (get-buffer-window (current-buffer) t)) (w (window-body-width win)))
-    (cond ((null omnidiff--last-sbs-width) (setq omnidiff--last-sbs-width w))
-          ((>= (abs (- w omnidiff--last-sbs-width)) 4) (when (timerp omnidiff--sbs-resize-timer) (cancel-timer omnidiff--sbs-resize-timer))
-           (setq omnidiff--sbs-resize-timer (run-with-idle-timer 0.15 nil #'omnidiff--reflow-sbs-buffer (current-buffer)))))))
+(defun om--cleanup-buf ()
+  (omnidiff-git-cancel-request)
+  (when (featurep 'omnidiff-image) (omnidiff-image-cleanup))
+  (om--rm-dirs (prog1 omnidiff--owned-tmpdirs (setq omnidiff--owned-tmpdirs nil))))
 (defun omnidiff--restore-location (file old-ln new-ln side &optional fallback-ln)
   "Move point to rendered position matching FILE, OLD-LN, NEW-LN, and SIDE."
   (when-let* ((_ file) (fpos (omnidiff--find-file-header-pos file))) (goto-char fpos)
@@ -188,21 +158,11 @@ else until the caller buffer is killed or Emacs exits."
 (defun om--rerun (&rest opts) (let ((cmd (or (om--ge command) (user-error "No omnidiff command recorded for this buffer"))))
     (cl-flet ((opt (k d) (if (plist-member opts k) (plist-get opts k) d)))
       (omnidiff-run (current-buffer) cmd (om--ge label) (om--ge repo-dir) (opt :preset (om--ge preset))
-                    (opt :layout (om--ge layout)) (plist-get opts :msg) (plist-get opts :preserve-img) nil
-                    (opt :whole (om--ge whole-updates)) (opt :reindent (om--ge paint-reindent-moves))))))
+                    :status-message (plist-get opts :msg) :preserve-state-p (plist-get opts :preserve-img)
+                    :navigation omnidiff--navigation
+                    :whole-updates (opt :whole (om--ge whole-updates))
+                    :paint-reindent-moves (opt :reindent (om--ge paint-reindent-moves))))))
 (defun om--toggle-opt (kw flag cur) (let ((n (not cur))) (om--rerun :preserve-img t kw n :msg (format "Omnidiff %s: %s..." flag (if n "on" "off")))))
-(defun omnidiff-cycle-layout (&optional reset-pinned-p)
-  "Cycle view layout (`unified' -> `side-by-side' -> `stacked').
-With prefix arg RESET-PINNED-P, also reset pinned image card modes."
-  (interactive "P") (let ((next (cl-ecase (om--ge layout) (unified 'side-by-side) (side-by-side 'stacked) (stacked 'unified))))
-    (cond ((omnidiff-git-pending-request)
-           (let ((m (format "Omnidiff layout: %s..." next))) (omnidiff-git-update-pending-layout next m) (message "%s" m)))
-          (omnidiff--diff (om--rerender (lambda () (setq omnidiff--layout next omnidiff--last-sbs-width
-                                                         (when (eq next 'side-by-side) (when-let* ((w (get-buffer-window (current-buffer) t))) (window-body-width w))))
-                                          (omnidiff-image-reset-layout-overrides reset-pinned-p))) (message "Omnidiff layout: %s" next))
-          (omnidiff--command (omnidiff-run (current-buffer) omnidiff--command omnidiff--label omnidiff--repo-dir
-                                           (om--ge preset) next (format "Omnidiff layout: %s..." next)))
-          (t (user-error "No omnidiff command recorded for this buffer")))))
 (om--defcmds (omnidiff-next-hunk () "Jump to next diff hunk." (om--jump 'omnidiff-hunk 1))
  (omnidiff-prev-hunk () "Jump to previous diff hunk." (om--jump 'omnidiff-hunk -1))
  (omnidiff-next-file () "Jump to next file card." (om--jump 'omnidiff-file-header 1))
@@ -235,21 +195,19 @@ With prefix arg RESET-PINNED-P, also reset pinned image card modes."
                (message "Reviewed %s (%d/%d) — next: %s" tgt rc tot (om--f next target-path))))
             (t (when-let* ((hdr (omnidiff--find-file-header-pos file))) (when (invisible-p (point)) (goto-char hdr)))
                (message "All %d %s reviewed!" tot (if (= tot 1) "file" "files")))) new)))
- (omnidiff-help () "Open context-aware transient menu for `omnidiff-mode'." (let ((img (omnidiff-image-card-ov-at)))
+ (omnidiff-help () "Open context-aware transient menu for `omnidiff-mode'." (let ((img (and (featurep 'omnidiff-image) (omnidiff-image-card-ov-at))))
   (cond ((not noninteractive) (call-interactively (if img #'omnidiff-image-menu #'omnidiff-overview-menu)))
-          (img (message "Omnidiff [image]: 1-6/i mode · b flip (DEL back) · h/l/←/→ adjust · +/-/0 zoom · t backdrop · r regions (</>) · o/RET open · x external · T tui · L load · TAB fold · v layout (%s) · q quit"
-                        (or omnidiff--layout omnidiff-default-layout)))
-          (t (message "Omnidiff: d dual · R reviewed · n/p hunk · ]/[ file · TAB/S-TAB/F fold · RET jump/drill · v view (%s) · H style (%s) · m preset · W whole · I reindent · c color (%s) · T tui · w wrap · g refresh · q quit"
-                      (or omnidiff--layout omnidiff-default-layout) (omnidiff-render-effective-highlight-style) omnidiff-color-scheme)))))
+          (img (message "Image: 1-3/i mode · b flip · h/l adjust · +/-/0 zoom · r regions · o open · L load · q quit"))
+          (t (message "Overview: d Dual · R reviewed · n/p hunk · ]/[ file · TAB fold · RET open · w wrap · g refresh · q quit")))))
  (omnidiff-jump-to-source () "Inspect container member, open Dual on text header, or visit source."
   (cond ((when-let* ((m (om--p container-member)) (cf (om--p container-file)))
            (let* ((cont (om--ef cf container)) (fam (and cont (om--jc cont family))) (key (om--jcm m key)) (dir (or omnidiff--repo-dir default-directory)))
              (pcase fam ('archives (omnidiff--drilldown-archive-member cf key dir omnidiff--command))
                     ('documents (omnidiff--drilldown-pdf-page cf key dir omnidiff--command))
                     (_ (let ((d (omnidiff-render-format-container-detail (om--jcm m detail-kind) (om--jcm m detail))))
-                         (message "%s member `%s' (%s)%s — press T to inspect visually in native omnidiff TUI"
+                         (message "%s member `%s' (%s)%s — M-x omnidiff-open-in-tui for native inspection"
                                   (omnidiff-render-container-family-label fam) key (om--jcm m status) (if (om--nonempty d) (concat ": " d) "")))))) t))
-        ((omnidiff-image-jump-at-point))
+        ((and (featurep 'omnidiff-image) (omnidiff-image-jump-at-point)))
         ((and (om--p file-header) (when-let* ((f (omnidiff--file-at-point))) (omnidiff--file-text-dual-p f))) (omnidiff-open-dual-at-point))
         (t (let* ((pos (point)) (rel (om--p file pos)) (new-ln (om--p new-line pos)) (old-ln (om--p old-line pos))
                   (before-only (and (null new-ln) (eq (om--p side pos) 'before)))
@@ -275,24 +233,16 @@ With prefix arg RESET-PINNED-P, also reset pinned image card modes."
          (side (cond ((eq st 'deleted) 'before) ((eq st 'added) 'after)
                      ((and (eq ss 'before) (integerp so)) 'before) ((integerp (or sn sl)) 'after) ((integerp so) 'before))))
     (om--open-dual (current-buffer) file :target-side side :target-line (if (eq side 'before) (or so sl) (or sn sl)))))
- (omnidiff-cycle-color-scheme () "Cycle `omnidiff-color-scheme' across semantic, calm, and paper schemes."
-  (message "Omnidiff color scheme: %s" (omnidiff-theme-cycle-color-scheme)))
  (omnidiff-toggle-wrap () "Toggle line truncation in the omnidiff buffer."
   (setq truncate-lines (not truncate-lines)) (message "Omnidiff line wrap: %s" (if truncate-lines "truncated" "wrapped")))
  (omnidiff-refresh () "Re-run the current omnidiff command in place, preserving image states." (om--rerun :preserve-img t))
  (omnidiff-cycle-preset () "Cycle omnidiff verbosity preset (`minimal' -> `full' -> `default')."
   (let ((n (pcase (om--ge preset) ('minimal 'full) ('full 'default) (_ 'minimal)))) (om--rerun :preset n :msg (format "Omnidiff preset: %s..." n))))
- (omnidiff-cycle-highlight-style () "Cycle Overview highlight style (`token' -> `subtle-line' -> `traditional')."
-  (let ((n (pcase (omnidiff-render-effective-highlight-style) ('token 'subtle-line) ('subtle-line 'traditional) (_ 'token))))
-    (setq omnidiff--highlight-style n) (when omnidiff--diff (om--rerender)) (message "Omnidiff highlight style: %s" n)))
  (omnidiff-toggle-whole-updates () "Toggle `--whole-updates' for this omnidiff buffer and re-run." (om--toggle-opt :whole "--whole-updates" (om--ge whole-updates)))
  (omnidiff-toggle-paint-reindent-moves () "Toggle `--paint-reindent-moves' for this omnidiff buffer and re-run."
-  (om--toggle-opt :reindent "--paint-reindent-moves" (om--ge paint-reindent-moves)))
- (omnidiff-open-in-tui () "Open the file at point in the interactive `omnidiff' terminal UI." (let ((f (omnidiff--file-at-point)))
-  (unless (and f (om--nonempty (om--f f target-path))) (user-error "No file at point to open in omnidiff TUI"))
-  (om--tui f (or omnidiff--repo-dir default-directory) omnidiff--command))))
+  (om--toggle-opt :reindent "--paint-reindent-moves" (om--ge paint-reindent-moves))))
 
-;;; Dual bridge, TUI launcher & container drilldown
+;;; Dual bridge and file materialization
 (defun omnidiff--file-text-dual-p (file)
   "Return non-nil when `omnidiff-file' FILE is a non-binary text file."
   (let ((pic (om--ef file picture))) (and (om--nonempty (om--f file target-path)) (not (om--f file too-large-p))
@@ -308,7 +258,10 @@ With prefix arg RESET-PINNED-P, also reset pinned image card modes."
          (full (when (and repo-dir (om--nonempty tgt)) (omnidiff-engine-expand-repo-path tgt repo-dir))))
     (when (and (not (eq (om--f file status) 'deleted)) (not (equal (om--f file new-mode) "120000"))
                full (not (file-symlink-p full)) (file-regular-p full)
-               (or (omnidiff-engine-unstaged-worktree-diff-p ec) (and (null (om--f file new-oid)) (consp ec) (equal (nth 2 ec) "diff")))) full)))
+               (or (omnidiff-engine-unstaged-worktree-diff-p ec)
+                   (equal (nth 2 ec) "ls-files")
+                   (and (null (om--f file new-oid)) (equal (nth 2 ec) "diff")
+                        (not (member "--cached" ec)) (not (member "--staged" ec))))) full)))
 (defun om--mat-sides (file repo-dir tmpdir &optional cmd)
   (cl-flet ((wsrc (tag path src) (let ((dest (omnidiff-git-blob-dest tag path tmpdir)))
                                    (with-temp-buffer (insert src) (let ((coding-system-for-write 'utf-8-unix) (write-region-inhibit-fsync t))
@@ -324,52 +277,19 @@ With prefix arg RESET-PINNED-P, also reset pinned image card modes."
                   ((and fa (file-symlink-p fa)) (omnidiff-git-write-small-temp (omnidiff-git-blob-dest "after-sym" target-path tmpdir)
                                                                                (encode-coding-string (file-symlink-p fa) 'utf-8)))
                   ((and fa (not (equal new-mode "120000")) (file-regular-p fa)) fa) ((stringp as) (wsrc "after-src" target-path as)) (t "/dev/null"))))))
-(defun om--tui-pair (bf af label dir &optional tmpdir)
-  (let* ((bin (or (executable-find omnidiff-executable) (user-error "Cannot find %s in exec-path" omnidiff-executable)))
-         (argv (list bin "--mode" "tui" "--" bf af)) (lbl (or label "diff")) (buf-name (format "*omnidiff tui: %s*" lbl))
-         (base-clean (format "omnidiff tui: %s" lbl)) (default-directory (or dir default-directory)) (caller (current-buffer))
-         (launcher (if (eq omnidiff-tui-launcher 'auto)
-                       (cond ((or (fboundp 'eat-make) (require 'eat nil t)) 'eat) ((or (fboundp 'vterm) (require 'vterm nil t)) 'vterm) (t 'ansi-term))
-                     omnidiff-tui-launcher))
-         (custom-p (and (not (memq launcher '(eat vterm ansi-term))) (functionp launcher))) tui-buf keep)
-    (cl-flet ((attach (b) (with-current-buffer b (push tmpdir omnidiff--tui-tmpdirs) (add-hook 'kill-buffer-hook #'om--cleanup-tui nil t)))
-              (cmd-str () (mapconcat #'shell-quote-argument argv " ")))
-      (unwind-protect (progn (setq tui-buf (cond
-        ((eq launcher 'eat) (unless (or (fboundp 'eat-make) (require 'eat nil t) (fboundp 'eat)) (user-error "Package `eat' is not installed"))
-         (if (not (fboundp 'eat-make)) (eat (cmd-str))
-           (let ((c (replace-regexp-in-string "\\`\\*\\(.*?\\)\\*\\(<[0-9]+>\\)?\\'" "\\1\\2" (generate-new-buffer-name buf-name))))
-             (cl-loop for n from 2 while (get-buffer (format "*%s*" c)) do (setq c (format "%s<%d>" base-clean n)))
-             (let ((b (apply #'eat-make c (car argv) nil (cdr argv)))) (when (buffer-live-p b) (pop-to-buffer b)) b))))
-        ((eq launcher 'vterm) (unless (or (fboundp 'vterm) (require 'vterm nil t)) (user-error "Package `vterm' is not installed"))
-         (let ((vterm-shell (cmd-str))) (vterm (generate-new-buffer-name buf-name))))
-        (custom-p (funcall launcher argv buf-name default-directory))
-        (t (require 'term) (let ((b (generate-new-buffer buf-name)))
-                             (with-current-buffer b (setq default-directory (or dir default-directory))
-                               (term-mode) (term-exec b buf-name (car argv) nil (cdr argv)) (term-char-mode)) (pop-to-buffer b) b))))
-        (when tmpdir (cond ((buffer-live-p tui-buf) (attach tui-buf) (setq keep t))
-                           (custom-p (when (buffer-live-p caller) (attach caller)) (push tmpdir omnidiff--ext-tui-tmpdirs)
-                                     (add-hook 'kill-emacs-hook #'om--cleanup-ext-tui) (setq keep t)))) tui-buf)
-        (when (and tmpdir (not keep)) (om--rm-dirs (list tmpdir)))))))
-(defun om--tui (target &optional repo-dir cmd) (om--with-tmpdir (tmpdir keep "omnidiff-tui-")
-  (if (omnidiff-dual-session-p target)
-      (let ((snap (omnidiff-dual-session-snapshot-paths target tmpdir))
-            (hint (or (om--ds target display-path) (om--ds target after-path) (om--ds target before-path) "diff")))
-        (when (nth 2 snap) (setq keep t)) (om--tui-pair (nth 0 snap) (nth 1 snap) hint default-directory (when (nth 2 snap) tmpdir)))
-    (let ((s (om--mat-sides target repo-dir tmpdir cmd))) (setq keep t)
-      (om--tui-pair (car s) (cdr s) (om--f target target-path) (or repo-dir default-directory) tmpdir)))))
-(cl-defun om--open-dual (ov-buf file &key reuse-session target-line target-side)
+(cl-defun om--open-dual (ov-buf file &key reuse-session target-line target-side deferred)
   (let ((pic (om--ef file picture)) (tgt (om--f file target-path)))
-    (cond ((om--f file too-large-p) (user-error "File exceeds blob size limit; press T to view in native omnidiff TUI"))
-          ((om--ef file container) (user-error "Cannot open container %s in Dual (use RET on a member or T for TUI)" tgt))
-          ((and pic (not (om--pic pic svg-p))) (user-error "Cannot open image %s in Dual (use image keys or T for TUI)" tgt))
+    (cond ((om--f file too-large-p) (user-error "File exceeds blob size limit; use M-x omnidiff-open-in-tui"))
+          ((om--ef file container) (user-error "Cannot open container %s in Dual (use RET on a member)" tgt))
+          ((and pic (not (om--pic pic svg-p))) (user-error "Cannot open image %s in Dual (use image keys)" tgt))
           ((not (omnidiff--file-text-dual-p file)) (user-error "Cannot open binary file %s in Dual" tgt)))
     (cl-flet ((tfs-of (d) (when d (cl-remove-if-not #'omnidiff--file-text-dual-p (omnidiff-diff-files d))))
-              (in-ov (fn) (when (buffer-live-p ov-buf) (with-current-buffer ov-buf (funcall fn))))
-              (modp (s) (and (omnidiff-dual-session-p s)
-                             (cl-some (lambda (b) (and (buffer-live-p b) (buffer-modified-p b))) (list (om--ds s before-buf) (om--ds s after-buf))))))
+              (in-ov (fn) (when (buffer-live-p ov-buf) (with-current-buffer ov-buf (funcall fn)))))
       (pcase-let* ((`(,diff ,repo-dir ,cmd ,preset ,whole ,reindent)
                     (with-current-buffer ov-buf (list omnidiff--diff (or omnidiff--repo-dir default-directory) omnidiff--command
                                                       (om--ge preset) (om--ge whole-updates) (om--ge paint-reindent-moves))))
+                   (navigation (in-ov (lambda () (when omnidiff--navigation (funcall omnidiff--navigation file)))))
+                   (labels (plist-get navigation :labels))
                    (tfs (tfs-of diff)) (idx (or (cl-position file tfs :test #'eq) 0)) (total (max 1 (length tfs)))
                    (st (om--f file status)) (add (eq st 'added)) (del (eq st 'deleted)) (wt (omnidiff--worktree-after-path file repo-dir cmd))
                    (ebuf (when wt (find-buffer-visiting wt))) (dirty (and ebuf (buffer-modified-p ebuf)))
@@ -388,58 +308,67 @@ With prefix arg RESET-PINNED-P, also reset pinned image card modes."
           (omnidiff-dual-open
            :before-path (if add "/dev/null" (om--f file before-disk-path)) :after-path (if del "/dev/null" (or wt (om--f file after-disk-path)))
            :before-source (unless add (or b-src "")) :after-source (unless del (or a-src "")) :after-buffer (when dirty ebuf)
-           :before-label (cond (add "/dev/null") ((eq st 'renamed) (om--f file path)) (t tgt)) :after-label (if del "/dev/null" tgt)
+           :before-label (cond (add "/dev/null") (labels (format "%s: %s" (car labels) (om--f file path)))
+                               ((eq st 'renamed) (om--f file path)) (t tgt))
+           :after-label (cond (del "/dev/null") (labels (format "%s: %s" (cdr labels) tgt)) (t tgt))
            :display-path tgt :json-diff jdiff :preset preset :whole-updates whole :paint-reindent-moves reindent :editable-after (and wt t)
            :initial-side target-side :reuse-session reuse-session :initial-line (when (and (integerp target-line) (> target-line 0)) target-line)
-           :nav-callbacks (list :file-index (1+ idx) :file-total total :next-file (lambda (s) (step 1 s)) :prev-file (lambda (s) (step -1 s))
-                                :open-overview (lambda (s) (when (omnidiff-dual-session-p s) (omnidiff-dual-close s t))
-                                                 (if (not (buffer-live-p ov-buf)) (message "Overview buffer is no longer open")
-                                                   (pop-to-buffer ov-buf) (in-ov (lambda () (omnidiff--restore-location file nil nil nil nil)))))
-                                :reviewed-p (lambda () (in-ov (lambda () (omnidiff--file-reviewed-p tgt))))
-                                :review-progress (lambda () (in-ov (lambda () (cons (omnidiff-render-reviewed-count) omnidiff--file-count))))
-                                :toggle-reviewed (lambda () (unless (buffer-live-p ov-buf) (user-error "Overview buffer is no longer open"))
-                                                   (in-ov (lambda () (omnidiff--set-file-reviewed file (not (omnidiff--file-reviewed-p tgt))))))
-                                :next-unreviewed (lambda (s) (if (not (buffer-live-p ov-buf)) (progn (message "Overview buffer is no longer open") nil)
-                                                               (when-let* ((nf (in-ov (lambda () (om--next-unrev (or (tfs-of omnidiff--diff) tfs) file)))))
-                                                                 (om--open-dual ov-buf nf :reuse-session s) nf)))
-                                :open-tui (lambda (s) (if (and (buffer-live-p ov-buf) (not (modp s))) (om--tui file repo-dir cmd) (om--tui s)))
-                                :on-quit (lambda (s) (when (and (omnidiff-dual-session-p s) (om--ds s mutated-p) (fboundp 'magit-refresh))
-                                                       (let* ((orig (in-ov (lambda () omnidiff--origin-buffer)))
-                                                              (mb (cond ((derived-mode-p 'magit-mode) (current-buffer))
-                                                                        ((and (buffer-live-p orig) (with-current-buffer orig (derived-mode-p 'magit-mode))) orig))))
-                                                         (when mb (with-current-buffer mb (ignore-errors (magit-refresh))))))))))))))
-(defun omnidiff-finalize-git-render (buffer diff saved-loc entry-policy &optional target-file target-line target-side final-msg)
-  "Finalize rendering DIFF in Overview BUFFER after an async Git request."
-  (pop-to-buffer buffer) (with-current-buffer buffer
-    (let ((kept (when (hash-table-p omnidiff--reviewed-files) (let ((tbl (make-hash-table :test #'equal)) paths)
-                  (when (omnidiff-diff-p diff) (dolist (f (omnidiff-diff-files diff))
-                    (let* ((tp (om--f f target-path)) (prev (gethash tp omnidiff--reviewed-files)))
-                      (when (and prev (equal prev (om--rev-sig f))) (puthash tp prev tbl) (push tp paths)))))
-                  (setq omnidiff--reviewed-files (when (> (hash-table-count tbl) 0) tbl)) (nreverse paths)))))
+           :nav-callbacks
+           (append
+            navigation
+            (list :file-index (1+ idx) :file-total total
+                  :next-file (lambda (s) (step 1 s)) :prev-file (lambda (s) (step -1 s))
+                  :open-overview
+                  (lambda (s)
+                    (omnidiff-dual-close s t)
+                    (unless (buffer-live-p ov-buf) (user-error "Overview buffer is no longer open"))
+                    (if deferred (om--present-overview ov-buf diff) (pop-to-buffer ov-buf))
+                    (in-ov (lambda () (omnidiff--restore-location file nil nil nil nil))))
+                  :reviewed-p (lambda () (in-ov (lambda () (omnidiff--file-reviewed-p tgt))))
+                  :review-progress
+                  (lambda () (in-ov (lambda () (cons (omnidiff-render-reviewed-count)
+                                                      (if deferred total omnidiff--file-count)))))
+                  :toggle-reviewed
+                  (lambda ()
+                    (unless (buffer-live-p ov-buf) (user-error "Overview buffer is no longer open"))
+                    (in-ov (lambda () (omnidiff--set-file-reviewed file (not (omnidiff--file-reviewed-p tgt))))))
+                  :next-unreviewed
+                  (lambda (s)
+                    (when-let* ((nf (in-ov (lambda () (om--next-unrev (tfs-of omnidiff--diff) file)))))
+                      (om--open-dual ov-buf nf :reuse-session s)
+                      nf))))))))))
+
+(defun om--present-overview (buffer diff &optional saved-loc)
+  "Render DIFF only when BUFFER is actually requested as an Overview."
+  (pop-to-buffer buffer)
+  (with-current-buffer buffer
+    (let ((kept (when (hash-table-p omnidiff--reviewed-files)
+                  (let ((tbl (make-hash-table :test #'equal)) paths)
+                    (dolist (f (omnidiff-diff-files diff))
+                      (let* ((tp (om--f f target-path)) (prev (gethash tp omnidiff--reviewed-files)))
+                        (when (and prev (equal prev (om--rev-sig f))) (puthash tp prev tbl) (push tp paths))))
+                    (setq omnidiff--reviewed-files (when (> (hash-table-count tbl) 0) tbl))
+                    (nreverse paths)))))
       (omnidiff-render-buffer diff kept))
-    (when (car saved-loc) (apply #'omnidiff--restore-location saved-loc)) (run-hooks 'omnidiff-after-diff-hook))
+    (when (car saved-loc) (apply #'omnidiff--restore-location saved-loc))
+    (run-hooks 'omnidiff-after-diff-hook)))
+
+(defun omnidiff-finalize-git-render (buffer diff saved-loc auto-open on-ready final-msg)
+  "Dispatch an async Git result without rendering a hidden Overview."
   (when (and final-msg (equal (current-message) final-msg)) (message nil))
-  (let* ((files (omnidiff-diff-files diff))
-         (matched (when target-file (cl-find-if (lambda (f) (or (equal (om--f f target-path) target-file) (equal (om--f f path) target-file))) files)))
-         (dual-target (when entry-policy (cond
-           ((and matched (omnidiff--file-text-dual-p matched)
-                 (or (eq entry-policy 'dual) (and (eq entry-policy 'auto) (eq omnidiff-magit-file-entry 'dual)))) matched)
-           ((eq entry-policy 'dual)
-            (or (cl-find-if (lambda (f) (and (omnidiff--file-text-dual-p f) (not (omnidiff-render-trivial-summary-p (om--ef f summary))))) files)
-                (cl-find-if #'omnidiff--file-text-dual-p files)))
-           ((and (eq entry-policy 'auto) (= (length files) 1) (omnidiff--file-text-dual-p (car files)) (om--f (car files) json-diff)) (car files))))))
-    (when (and matched (null saved-loc)) (with-current-buffer buffer
-      (when-let* ((hdr (omnidiff--find-file-header-pos matched))) (goto-char hdr)
-        (unless dual-target (when-let* ((ov (om--p body-ov hdr))) (omnidiff--set-overlay-folded ov nil))))))
-    (when dual-target (om--open-dual buffer dual-target :target-line (when (eq dual-target matched) target-line)
-                                     :target-side (when (eq dual-target matched) target-side)))))
+  (let* ((files (omnidiff-diff-files diff)) (first (car files)))
+    (cond (on-ready (funcall on-ready buffer diff))
+          ((and auto-open first (not (cdr files)) (omnidiff--file-text-dual-p first)
+                (om--f first json-diff) (not (get-buffer-window buffer t)))
+           (om--open-dual buffer first :deferred t))
+          (t (om--present-overview buffer diff saved-loc)))))
 (defun om--open-solo (file label dir &optional owned-tmpdir)
   (let ((buf (get-buffer-create (format "*omnidiff: %s*" label))) (diff (make-omnidiff-diff :files (list file))))
     (with-current-buffer buf
       (unless (derived-mode-p 'omnidiff-mode) (omnidiff-mode)) (om--cleanup-buf) (when owned-tmpdir (push owned-tmpdir omnidiff--owned-tmpdirs))
       (setq default-directory (or dir default-directory) omnidiff--command nil omnidiff--repo-dir (or dir default-directory)
             omnidiff--label label omnidiff--preset omnidiff-default-preset
-            omnidiff--layout (or omnidiff--layout omnidiff-default-layout) omnidiff--diff diff omnidiff--reviewed-files nil))
+            omnidiff--navigation nil omnidiff--diff diff omnidiff--reviewed-files nil))
     (pop-to-buffer buf) (with-current-buffer buf (omnidiff-render-buffer diff)) buf))
 (cl-defun om--open-pair (b-abs a-abs jdiff &key display-path before-label after-label dir preset
                                (whole-updates omnidiff-whole-updates) (paint-reindent-moves omnidiff-paint-reindent-moves)
@@ -462,91 +391,16 @@ With prefix arg RESET-PINNED-P, also reset pinned image card modes."
                              :after-label (or after-label (if an "/dev/null" (file-name-nondirectory a-abs)))
                              :display-path disp :json-diff jdiff :preset (or preset omnidiff-default-preset)
                              :whole-updates (and whole-updates t) :paint-reindent-moves (and paint-reindent-moves t)
-                             :editable-after ed :nav-callbacks (list :open-tui #'om--tui))))
+                             :editable-after ed)))
                  (when owned-tmpdir (om--rm-dirs (list owned-tmpdir))) sess))))))
-(defconst omnidiff--archive-extract-py (concat "import bz2,gzip,lzma,os,sys,tarfile,zipfile\n"
-          "def norm(s):\n while s.startswith('./'): s=s[2:]\n return s.lstrip('/')\n"
-          "def pick(xs,fn,k):\n nk=norm(k)\n return next((x for x in xs if fn(x)==k),None) or next((x for x in xs if norm(fn(x))==nk),None)\n"
-          "def dump(fp,dst,lim,sz=0):\n if lim>0 and sz>lim: sys.exit(3)\n n=0\n try:\n  with open(dst,'wb') as o:\n"
-          "   while (c:=fp.read(65536)):\n    n+=len(c)\n    if lim>0 and n>lim: sys.exit(3)\n    o.write(c)\n"
-          " except BaseException:\n  try: os.unlink(dst)\n  except OSError: pass\n  raise\n"
-          "def ext(s,k,d,l):\n if not s or s=='/dev/null' or not os.path.isfile(s): return\n"
-          " if zipfile.is_zipfile(s):\n  with zipfile.ZipFile(s) as z:\n   if (i:=pick(z.infolist(),lambda x:x.filename,k)) and not i.is_dir():\n"
-          "    with z.open(i) as f: dump(f,d,l,i.file_size)\n  return\n"
-          " try:\n  if tarfile.is_tarfile(s):\n   with tarfile.open(s,'r:*') as t:\n"
-          "    if (m:=pick(t.getmembers(),lambda x:x.name,k)) and m.isfile() and (f:=t.extractfile(m)):\n     with f: dump(f,d,l,m.size)\n   return\n"
-          " except tarfile.TarError: pass\n with open(s,'rb') as f: h=f.read(6)\n"
-          " op=(gzip.open if h[:2]==b'\\x1f\\x8b' else bz2.open if h[:3]==b'BZh' else\n"
-          "     lzma.open if h==b'\\xfd7zXZ\\x00' or s.endswith(('.xz','.lzma')) else None)\n"
-          " if op:\n  with op(s,'rb') as f: dump(f,d,l)\n"
-          "a=sys.argv; l=int(a[6]) if len(a)>6 else 0; ext(a[1],a[3],a[4],l); ext(a[2],a[3],a[5],l)\n")
-  "Python 3 script extracting one archive member from BEFORE and AFTER files.")
-(defun omnidiff--drilldown-archive-member (file key repo-dir cmd)
-  "Extract archive member KEY from FILE and open the appropriate diff viewer."
-  (when (or (not (stringp key)) (string-search "\x00" key)) (user-error "Invalid archive member key"))
-  (let ((py (or (executable-find "python3") (user-error "python3 is required to inspect archive members (or press T for omnidiff TUI)")))
-        (max-b (if (and (integerp omnidiff-archive-extract-max-bytes) (>= omnidiff-archive-extract-max-bytes 0))
-                   omnidiff-archive-extract-max-bytes (* 64 1024 1024))))
-    (om--with-tmpdir (tmpdir keep "omnidiff-archive-")
-      (let* ((sides (om--mat-sides file repo-dir tmpdir cmd))
-             (hint (if (string= key "(content)") (file-name-sans-extension (file-name-nondirectory (om--f file target-path))) key))
-             (clean (replace-regexp-in-string "[\\\\/\x00]" "_" (omnidiff-engine-sanitize-filename-hint hint)))
-             (base (cond ((member clean '("" "." "..")) "member") ((string-prefix-p "~" clean) (concat "_" (substring clean 1))) (t clean))))
-        (pcase-let* ((`(,bo ,ao) (mapcar (lambda (s) (let* ((d (expand-file-name s tmpdir)) (o (expand-file-name (concat "./" base) d)))
-                                                       (make-directory d t)
-                                                       (unless (and (string-prefix-p (file-name-as-directory d) o) (file-in-directory-p o d))
-                                                         (user-error "Refusing unsafe archive member path `%s'" key)) o)) '("before" "after")))
-                     (rc (call-process py nil nil nil "-c" omnidiff--archive-extract-py (car sides) (cdr sides) key bo ao (number-to-string max-b))))
-          (cond ((and (integerp rc) (= rc 3))
-                 (user-error "Archive member `%s' exceeds extraction size limit (%s; see `omnidiff-archive-extract-max-bytes') — press T for native omnidiff TUI"
-                             key (file-size-human-readable max-b)))
-                ((not (and (integerp rc) (zerop rc))) (user-error "Failed to extract archive member `%s'" key)))
-          (let ((eb (if (file-exists-p bo) bo "/dev/null")) (ea (if (file-exists-p ao) ao "/dev/null")))
-            (when (and (om--nullp eb) (om--nullp ea)) (user-error "Could not extract member `%s' from archive" key))
-            (let* ((preset (om--ge preset)) (whole (om--ge whole-updates)) (reindent (om--ge paint-reindent-moves))
-                   (res (om--open-pair eb ea (omnidiff-engine-run-pair eb ea preset nil whole reindent)
-                                       :display-path (format "%s :: %s" (om--f file target-path) key)
-                                       :before-label (if (om--nullp eb) "/dev/null" (format "%s (before)" key))
-                                       :after-label (if (om--nullp ea) "/dev/null" (format "%s (after)" key))
-                                       :dir repo-dir :preset preset :whole-updates whole :paint-reindent-moves reindent :owned-tmpdir tmpdir)))
-              (setq keep t) res)))))))
-(defun omnidiff--drilldown-pdf-page (file key repo-dir cmd)
-  "Rasterize PDF page identified by KEY in FILE and open visual image diff."
-  (let* ((cont (om--ef file container))
-         (pdf-p (cl-every (lambda (s) (let ((f (and (omnidiff-json-container-side-p s)
-                                                    (downcase (string-trim (or (omnidiff-json-container-side-format s) ""))))))
-                                        (or (null f) (string-empty-p f) (string= f "pdf") (string-prefix-p "pdf " f) (string-prefix-p "pdf/" f))))
-                          (when cont (list (om--jc cont before) (om--jc cont after)))))
-         (page (when (and pdf-p (stringp key)) (let ((case-fold-search t))
-                 (when (string-match "\\`\\(?:page[[:space:]_-]+\\)?\\([0-9]+\\)\\'" key) (string-to-number (match-string 1 key))))))
-         (pdftoppm (executable-find "pdftoppm")) (mutool (executable-find "mutool")))
-    (cond ((not pdf-p) (message "Document member `%s' — press T to inspect in native omnidiff TUI" key))
-          ((not (and (integerp page) (> page 0))) (message "PDF member `%s' — press T to inspect in native omnidiff TUI" key))
-          ((not (or pdftoppm mutool)) (message "PDF page preview requires `pdftoppm' (poppler) or `mutool' (mupdf); press T for native omnidiff TUI"))
-          (t (let ((ps (number-to-string page))) (om--with-tmpdir (tmpdir keep "omnidiff-pdf-")
-               (cl-flet ((has-bytes (p) (and (file-exists-p p) (> (or (file-attribute-size (file-attributes p)) 0) 0))))
-                 (pcase-let* ((sides (om--mat-sides file repo-dir tmpdir cmd))
-                              (`(,eb ,ea) (cl-mapcar (lambda (pdf tag) (let ((out (expand-file-name (concat tag ".png") tmpdir)))
-                                (when (and (stringp pdf) (not (om--nullp pdf)) (file-exists-p pdf))
-                                  (let* ((abs (expand-file-name (if (string-prefix-p "~" pdf) (concat "./" pdf) pdf)))
-                                         (pfx (expand-file-name tag tmpdir))
-                                         (rc (if pdftoppm (call-process pdftoppm nil nil nil "-png" "-r" "150" "-f" ps "-l" ps "-singlefile" abs pfx)
-                                               (call-process mutool nil nil nil "draw" "-F" "png" "-r" "150" "-o" out abs ps))))
-                                    (unless (and (integerp rc) (zerop rc) (has-bytes out))
-                                      (when (file-exists-p out) (ignore-errors (delete-file out))))))
-                                (if (has-bytes out) out "/dev/null"))) (list (car sides) (cdr sides)) '("before" "after"))))
-                   (when (and (om--nullp eb) (om--nullp ea)) (user-error "Could not rasterize PDF page %d" page))
-                   (let* ((disp (format "%s (page %d)" (om--f file target-path) page)) (pic (om--jd (omnidiff-engine-run-pair eb ea) picture))
-                          (buf (om--open-solo (omnidiff-image-make-file-from-paths eb ea pic disp) disp repo-dir tmpdir)))
-                     (setq keep t) buf)))))))))
 
 ;;; Major mode & Git / Magit / standalone commands
 (defvar-keymap omnidiff-mode-map :parent special-mode-map
   "d" #'omnidiff-open-dual-at-point "RET" #'omnidiff-jump-to-source "?" #'omnidiff-help "g" #'omnidiff-refresh
   "n" #'omnidiff-next-hunk "p" #'omnidiff-prev-hunk "]" #'omnidiff-next-file "[" #'omnidiff-prev-file
   "N" #'omnidiff-next-file "P" #'omnidiff-prev-file "TAB" #'omnidiff-toggle-fold "<backtab>" #'omnidiff-toggle-fold-all
-  "F" #'omnidiff-toggle-fold-trivial "R" #'omnidiff-toggle-reviewed "v" #'omnidiff-cycle-layout "H" #'omnidiff-cycle-highlight-style
-  "m" #'omnidiff-cycle-preset "c" #'omnidiff-cycle-color-scheme "w" #'omnidiff-toggle-wrap "T" #'omnidiff-open-in-tui
+  "F" #'omnidiff-toggle-fold-trivial "R" #'omnidiff-toggle-reviewed
+  "m" #'omnidiff-cycle-preset "w" #'omnidiff-toggle-wrap
   "W" #'omnidiff-toggle-whole-updates "I" #'omnidiff-toggle-paint-reindent-moves)
 
 ;;;###autoload
@@ -557,61 +411,38 @@ With prefix arg RESET-PINNED-P, also reset pinned image card modes."
               face-remapping-alist (assq-delete-all 'header-line face-remapping-alist))
   (face-remap-add-relative 'header-line 'omnidiff-header-line)
   (add-to-invisibility-spec 'omnidiff-fold) (add-to-invisibility-spec 'omnidiff-hunk-fold)
-  (dolist (fn '(omnidiff-image-on-window-resize om--on-resize)) (add-hook 'window-size-change-functions fn nil t))
   (dolist (h '(kill-buffer-hook change-major-mode-hook)) (add-hook h #'om--cleanup-buf nil t)))
 
 (defun om--read-rev ()
-  (if (and (fboundp 'magit-read-branch-or-commit) (fboundp 'magit-thing-at-point) (fboundp 'magit-branch-or-commit-at-point))
-      (or (and (not current-prefix-arg) (or (magit-thing-at-point 'git-revision t) (magit-branch-or-commit-at-point)))
-          (magit-read-branch-or-commit "Revision"))
-    (let ((r (read-string "Revision (default HEAD): " nil nil "HEAD"))) (if (string-empty-p r) "HEAD" r))))
-(defun om--magit-files () (when (and (fboundp 'magit-diff-arguments)
-  (or (and (boundp 'transient-current-command) (memq transient-current-command '(magit-diff magit-diff-refresh)))
-      (derived-mode-p 'magit-diff-mode)))
-  (let ((fs (cadr (magit-diff-arguments)))) (when (and (listp fs) fs (cl-every #'stringp fs)) fs))))
-(defun om--magit-spec () (when (derived-mode-p 'magit-mode)
-  (let* ((rel (or (om--fcall magit-file-at-point) (om--fcall magit-thing-at-point 'filename t)
-                  (let ((v (om--fcall magit-section-value-if 'file))) (when (stringp v) v))
-                  (when-let* ((bf buffer-file-name) (r (omnidiff-git-toplevel (file-name-directory bf))))
-                    (file-relative-name (file-truename bf) (file-truename r)))))
-         (untr (and rel (ignore-errors (om--fcall magit-section-match '[file untracked]))))
-         (hunk (and rel (not untr) (fboundp 'magit-current-section) (fboundp 'magit-diff-hunk-line) (ignore-errors (om--fcall magit-section-match 'hunk))))
-         (bp (and hunk (eq (char-after (line-beginning-position)) ?-)))
-         (ln (when hunk (ignore-errors (magit-diff-hunk-line (magit-current-section) bp)))) (pln (when (and (integerp ln) (> ln 0)) ln)))
-    (list :origin-buf (current-buffer) :file rel :line pln :side (when pln (if bp 'before 'after)) :untracked (and untr t)))))
-(defun om--read-diff-arg () (if (and (fboundp 'magit-diff--dwim) (fboundp 'magit-diff-read-range-or-commit))
-  (or (and current-prefix-arg (magit-diff-read-range-or-commit "Range"))
-      (pcase (magit-diff--dwim) ('unmerged (user-error "Unmerged diffs are not yet implemented"))
-             ('unstaged nil) ('staged "--cached") (`(stash . ,v) (cons 'stash v)) (`(commit . ,v) (cons 'commit v))
-             ((and r (pred stringp)) r) (_ (magit-diff-read-range-or-commit "Range/Commit"))))
-  (when current-prefix-arg (let ((r (read-string "Git diff range (empty for unstaged): "))) (unless (string-empty-p r) r)))))
-(defun om--run-git (buf-name subcmd args label files target-spec auto-dual)
-  (omnidiff-run (get-buffer-create buf-name) `("git" "--no-pager" ,subcmd "--ext-diff" ,@args ,@(when files (cons "--" files)))
-                (concat label (cond ((null files) "") ((= (length files) 1) (format " (%s)" (car files))) (t (format " (%d files)" (length files)))))
-                nil nil nil nil nil (or auto-dual t) nil nil target-spec))
+  (read-string "Revision (default HEAD): " nil nil "HEAD"))
+
+(defun om--run-git (buf-name subcmd args label files)
+  (omnidiff-run (get-buffer-create buf-name)
+                `("git" "--no-pager" ,subcmd "--ext-diff" ,@args ,@(when files (cons "--" files)))
+                (if files (format "%s (%d files)" label (length files)) label)
+                nil nil :auto-open (eq omnidiff-single-file-entry 'auto)))
+
 (defun om--def-pair (a b) (omnidiff-engine-run-pair a b omnidiff-default-preset nil omnidiff-whole-updates omnidiff-paint-reindent-moves))
 
 ;;;###autoload
-(defun omnidiff-show (rev &optional files target-spec auto-dual)
-  "Show \"git show REV\" with `omnidiff' for optional pathspecs FILES.
-TARGET-SPEC passes Magit target metadata; AUTO-DUAL overrides entry policy."
-  (interactive (list (om--read-rev) (om--magit-files) (om--magit-spec))) (unless rev (user-error "No revision specified"))
-  (om--run-git (concat "*git show omnidiff " rev "*") "show" (list rev) (format "show %s" rev) files target-spec auto-dual))
+(defun omnidiff-show (rev &optional files)
+  "Review a Git revision REV, optionally restricted to FILES."
+  (interactive (list (om--read-rev)))
+  (unless rev (user-error "No revision specified"))
+  (om--run-git (concat "*git show omnidiff " rev "*") "show" (list rev) (format "show %s" rev) files))
 
 ;;;###autoload
-(defun omnidiff-diff (&optional arg files target-spec auto-dual)
-  "Show \"git diff ARG\" with `omnidiff' for optional pathspecs FILES.
-Handles `(commit . REV)', `(stash . REV)', and Magit untracked TARGET-SPEC."
-  (interactive (let ((spec (om--magit-spec)))
-                 (if (and (not current-prefix-arg) (plist-get spec :untracked)) (list nil nil spec) (list (om--read-diff-arg) (om--magit-files) spec))))
-  (cond ((and (plist-get target-spec :untracked) (plist-get target-spec :file))
-         (omnidiff-files "/dev/null" (omnidiff-engine-expand-repo-path (plist-get target-spec :file)
-                                                                      (or (om--fcall magit-toplevel) (omnidiff-git-toplevel) default-directory))))
-        ((and (consp arg) (eq (car arg) 'commit)) (omnidiff-show (cdr arg) files target-spec auto-dual))
-        (t (let ((stash (and (consp arg) (eq (car arg) 'stash) (cdr arg))))
-             (om--run-git (if stash (format "*git diff omnidiff %s*" stash) (concat "*git diff omnidiff" (if arg (concat " " arg) "") "*"))
-                          "diff" (if stash (list (concat stash "^") stash) (when arg (list arg)))
-                          (or stash (pcase arg ('nil "unstaged") ("--cached" "staged") (_ arg))) files target-spec auto-dual)))))
+(defun omnidiff-diff (&optional arg files)
+  "Review a Git diff, or use the file and selection in a Magit buffer."
+  (interactive
+   (when (and current-prefix-arg (not (derived-mode-p 'magit-mode)))
+     (let ((range (read-string "Git range (empty for unstaged): ")))
+       (unless (string-empty-p range) (list range)))))
+  (if (and (called-interactively-p 'interactive) (derived-mode-p 'magit-mode))
+      (call-interactively #'omnidiff-magit)
+    (om--run-git (concat "*git diff omnidiff" (if arg (concat " " arg) "") "*")
+                 "diff" (when arg (list arg))
+                 (pcase arg ('nil "unstaged") ("--cached" "staged") (_ arg)) files)))
 
 ;;;###autoload
 (defun omnidiff-files (before after)
@@ -651,7 +482,7 @@ Handles `(commit . REV)', `(stash . REV)', and Magit untracked TARGET-SPEC."
                           :before-label (buffer-name b1) :after-label (buffer-name b2) :display-path (format "%s vs %s" (buffer-name b1) (buffer-name b2))
                           :json-diff (om--def-pair (omnidiff-engine-write-temp-for-buffer b1 tmpdir) (omnidiff-engine-write-temp-for-buffer b2 tmpdir))
                           :preset omnidiff-default-preset :whole-updates omnidiff-whole-updates :paint-reindent-moves omnidiff-paint-reindent-moves
-                          :editable-after (not (with-current-buffer b2 buffer-read-only)) :nav-callbacks (list :open-tui #'om--tui)))))
+                          :editable-after (not (with-current-buffer b2 buffer-read-only))))))
 
 ;;;###autoload
 (defun omnidiff-buffer-vs-head (&optional rev)
@@ -668,26 +499,6 @@ Handles `(commit . REV)', `(stash . REV)', and Magit untracked TARGET-SPEC."
                                  :after-label (format "%s (live)" rel) :dir root :owned-tmpdir tmpdir :after-buffer cur :force-editable t
                                  :dual-before-path (when (om--nullp bf) "/dev/null") :dual-after-path file :before-null-empty t)))
         (setq keep t) res))))
-
-;;;###autoload
-(defun omnidiff-magit-dual ()
-  "Open Dual semantic viewer for the file or range at point in Magit/Git."
-  (interactive) (let* ((in-magit (and (derived-mode-p 'magit-mode) (fboundp 'magit-diff--dwim)))
-         (spec (when in-magit (om--magit-spec))) (repo (or (om--fcall magit-toplevel) (omnidiff-git-toplevel))))
-    (cond ((and (not in-magit) buffer-file-name repo) (omnidiff-buffer-vs-head "HEAD"))
-          ((and in-magit (plist-get spec :untracked) (plist-get spec :file)) (omnidiff-diff nil nil spec 'force))
-          (in-magit (omnidiff-diff (om--read-diff-arg) (om--magit-files) spec 'force))
-          (repo (with-current-buffer (find-file-noselect (read-file-name "Diff file against HEAD: " repo nil t)) (omnidiff-buffer-vs-head "HEAD")))
-          (t (user-error "Not in a Git repository or visiting a file")))))
-
-;;;###autoload
-(defun omnidiff-magit-setup ()
-  "Idempotently append Omnidiff `D', `S', and `V' suffixes to `magit-diff'."
-  (with-eval-after-load 'magit-diff
-    (when-let* ((m (cl-loop for s in '(("D" "Omnidiff DWIM" omnidiff-diff) ("S" "Omnidiff Show commit" omnidiff-show)
-                                       ("V" "Omnidiff Dual (review)" omnidiff-magit-dual))
-                            unless (ignore-errors (transient-get-suffix 'magit-diff (car s))) collect s)))
-      (transient-append-suffix 'magit-diff '(-1 -1) (vconcat m)))))
 
 (provide 'omnidiff)
 ;;; omnidiff.el ends here

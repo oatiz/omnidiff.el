@@ -19,10 +19,13 @@
 
 (require 'omnidiff-theme-test)
 (require 'omnidiff-engine-test)
+(require 'omnidiff-syntax-test)
 (require 'omnidiff-render-test)
 (require 'omnidiff-dual-test)
+(require 'omnidiff-inspect-test)
 (require 'omnidiff-image-test)
 (require 'omnidiff-git-test)
+(require 'omnidiff-magit-test)
 
 (provide 'omnidiff-test)
 ;;; omnidiff-test.el ends here

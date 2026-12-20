@@ -74,11 +74,11 @@
       (pcase-let* ((`(,fa . ,fb) (omnidiff-dual-test--write-python-pair dir))
                    (orig-width (frame-width (selected-frame)))
                    (omnidiff-dual-layout 'auto)
-                   (omnidiff-dual-min-width 100)
+                   (omnidiff-dual-min-width (min 100 orig-width))
                    (omnidiff-dual-fold-unchanged nil))
         (unwind-protect
             (progn
-              (set-frame-width (selected-frame) 140)
+              (omnidiff-test--set-frame-width (selected-frame) 140)
               (let* ((user-buf (find-file-noselect fb))
                      (sess (omnidiff-dual-open :before-path fa
                                                :after-path fb
@@ -103,8 +103,8 @@
                     (with-current-buffer buf
                       (dolist (ov tok-ovs)
                         (let ((face (overlay-get ov 'face)))
-                          (should (memq face '(omnidiff-token-insert omnidiff-token-delete
-                                               omnidiff-token-update omnidiff-token-move)))
+                          (should (memq face '(omnidiff-dual-token-insert omnidiff-dual-token-delete
+                                               omnidiff-dual-token-update omnidiff-dual-token-move)))
                           (should-not (eq (face-attribute face :extend nil) t))
                           (should-not (string-search "\n" (buffer-substring-no-properties
                                                            (overlay-start ov) (overlay-end ov)))))))))
@@ -121,7 +121,7 @@
                                              (overlay-start ov) (overlay-end ov))
                                             "宇宙")))
                                  (omnidiff-test--token-overlays ab)))))
-          (set-frame-width (selected-frame) orig-width))))))
+          (omnidiff-test--set-frame-width (selected-frame) orig-width))))))
 
 (ert-deftest omnidiff-dual-test/change-stepping-and-move-counterpart ()
   "`n'/`p' wrap across all stops and RET round-trips moved block counterparts."
@@ -131,11 +131,11 @@
       (pcase-let* ((`(,fa . ,fb) (omnidiff-dual-test--write-python-pair dir))
                    (orig-width (frame-width (selected-frame)))
                    (omnidiff-dual-layout 'auto)
-                   (omnidiff-dual-min-width 100)
+                   (omnidiff-dual-min-width (min 100 orig-width))
                    (omnidiff-dual-fold-unchanged nil))
         (unwind-protect
             (progn
-              (set-frame-width (selected-frame) 140)
+              (omnidiff-test--set-frame-width (selected-frame) 140)
               (let* ((sess (omnidiff-dual-open :before-path fa
                                                :after-path fb
                                                :editable-after t))
@@ -172,22 +172,22 @@
                       (should (= (cdr ret) orig-pt))))
                   (should (eq (omnidiff-dual--session-active-side sess) 'before))
                   (should (= (with-current-buffer bb (point)) orig-pt)))))
-          (set-frame-width (selected-frame) orig-width))))))
+          (omnidiff-test--set-frame-width (selected-frame) orig-width))))))
 
-(ert-deftest omnidiff-dual-test/context-folding-and-layout-cycling ()
-  "`z' folds unchanged runs with `@' breadcrumbs and `v'/`o' cycle layouts cleanly."
+(ert-deftest omnidiff-dual-test/context-folding-and-auto-layout ()
+  "Fold unchanged runs with breadcrumbs and flip panes in narrow frames."
   (skip-unless (executable-find omnidiff-executable))
   (omnidiff-test--with-temp-dir dir
     (omnidiff-test--with-buffer-cleanup
       (pcase-let* ((`(,fa . ,fb) (omnidiff-dual-test--write-python-pair dir))
                    (orig-width (frame-width (selected-frame)))
                    (omnidiff-dual-layout 'auto)
-                   (omnidiff-dual-min-width 100)
+                   (omnidiff-dual-min-width (min 100 orig-width))
                    (omnidiff-dual-fold-unchanged nil)
                    (omnidiff-dual-context-lines 2))
         (unwind-protect
             (progn
-              (set-frame-width (selected-frame) 140)
+              (omnidiff-test--set-frame-width (selected-frame) 140)
               (let* ((sess (omnidiff-dual-open :before-path fa
                                                :after-path fb
                                                :editable-after t))
@@ -214,22 +214,21 @@
                                  (1- initial-count))))))
                 (omnidiff-dual-toggle-fold)
                 (should-not (omnidiff-dual--session-fold-unchanged sess))
-                ;; 2. `v' toggles dual <-> single; `o' flips panes; `C-u v' restores `auto'.
+                ;; 2. Auto layout falls back to one pane below the width threshold.
                 (should (omnidiff-dual--dual-visible-p sess))
-                (should (eq (omnidiff-dual-cycle-layout) 'single))
-                (should-not (omnidiff-dual--dual-visible-p sess))
+                (should (eq (key-binding (kbd "o")) #'omnidiff-dual-switch-pane))
                 (let ((before-flip (omnidiff-dual--session-active-side sess)))
-                  (let ((after-flip (omnidiff-dual-switch-pane)))
+                  (let* ((omnidiff-dual-min-width (1+ (frame-width)))
+                         (after-flip (omnidiff-dual-switch-pane)))
+                    (should-not (omnidiff-dual--dual-visible-p sess))
                     (should-not (eq after-flip before-flip))
                     (should (eq (omnidiff-dual--session-active-side sess) after-flip))
                     (should (eq (window-buffer (selected-window))
                                 (omnidiff-dual--side-buf sess after-flip))))
                   (should (eq (omnidiff-dual-switch-pane) before-flip)))
-                (should (eq (omnidiff-dual-cycle-layout) 'dual))
-                (should (omnidiff-dual--dual-visible-p sess))
-                (should (eq (omnidiff-dual-cycle-layout t) 'auto))
+                (should (eq (omnidiff-dual--session-layout sess) 'auto))
                 (should (omnidiff-dual--dual-visible-p sess))))
-          (set-frame-width (selected-frame) orig-width))))))
+          (omnidiff-test--set-frame-width (selected-frame) orig-width))))))
 
 (ert-deftest omnidiff-dual-test/live-edit-reuse-and-teardown ()
   "Live edit refresh, `:reuse-session' swap, and `q' teardown clean up resources."
@@ -241,12 +240,12 @@
                    (fb2 (expand-file-name "swap_after.py" dir))
                    (orig-width (frame-width (selected-frame)))
                    (omnidiff-dual-layout 'auto)
-                   (omnidiff-dual-min-width 100)
+                   (omnidiff-dual-min-width (min 100 orig-width))
                    (omnidiff-dual-fold-unchanged nil)
                    (omnidiff-dual-live-update 'on-save))
         (unwind-protect
             (progn
-              (set-frame-width (selected-frame) 140)
+              (omnidiff-test--set-frame-width (selected-frame) 140)
               (with-temp-file fa2 (insert "def swapped():\n    return 100\n"))
               (with-temp-file fb2 (insert "def swapped():\n    return 234\n"))
               (let* ((user-buf (find-file-noselect fb))
@@ -270,7 +269,7 @@
                 (omnidiff-test--wait-dual sess)
                 (should (cl-some (lambda (ov)
                                    (with-current-buffer ab
-                                     (and (eq (overlay-get ov 'face) 'omnidiff-token-insert)
+                                     (and (eq (overlay-get ov 'face) 'omnidiff-dual-token-insert)
                                           (string-search "live_added_var"
                                                          (buffer-substring-no-properties
                                                           (overlay-start ov) (overlay-end ov))))))
@@ -321,7 +320,7 @@
                       (should-not (bound-and-true-p omnidiff-dual-mode))
                       (should-not omnidiff-dual--session)
                       (should-not (omnidiff-test--token-overlays user-buf2)))))))
-          (set-frame-width (selected-frame) orig-width))))))
+          (omnidiff-test--set-frame-width (selected-frame) orig-width))))))
 
 (ert-deftest omnidiff-dual-test/entrypoints-files-and-buffers ()
   "`omnidiff-files' on Python files and `omnidiff-buffers' open Dual sessions."
@@ -331,7 +330,7 @@
       (let ((orig-width (frame-width (selected-frame))))
         (unwind-protect
             (progn
-              (set-frame-width (selected-frame) 140)
+              (omnidiff-test--set-frame-width (selected-frame) 140)
               ;; 1. `omnidiff-files' on Python pair -> Dual viewer with token overlays.
               (let ((py-a (expand-file-name "left.py" dir))
                     (py-b (expand-file-name "right.py" dir)))
@@ -360,7 +359,7 @@
                   (should (buffer-live-p ub2))
                   (should-not (omnidiff-test--token-overlays ub1))
                   (should-not (omnidiff-test--token-overlays ub2)))))
-          (set-frame-width (selected-frame) orig-width))))))
+          (omnidiff-test--set-frame-width (selected-frame) orig-width))))))
 
 (ert-deftest omnidiff-dual-test/stale-line-starts-during-live-edit ()
   "Stale cached `line-starts' during live editing stays safe across Dual helpers."
@@ -696,6 +695,11 @@
   (should (commandp 'omnidiff-overview-menu))
   (should (commandp 'omnidiff-dual-menu))
   (should (commandp 'omnidiff-image-menu))
+  (let ((keys (mapcar (lambda (suffix) (oref suffix key))
+                      (transient-suffixes 'omnidiff-dual-menu))))
+    (dolist (key '("B" "v" "c" "T"))
+      (should-not (keymap-lookup omnidiff-dual-mode-map key))
+      (should-not (member key keys))))
   (should (eq (lookup-key omnidiff-dual-edit-mode-map (kbd "C-c z"))
               #'omnidiff-dual-toggle-fold))
   (should (eq (lookup-key omnidiff-dual-edit-mode-map (kbd "C-c RET"))
@@ -707,6 +711,49 @@
                               '(insert delete update move))))
              4)))
 
+(ert-deftest omnidiff-dual-test/read-only-file-and-hunk-actions ()
+  "Review dispatches to the current session; editing keeps normal keys."
+  (omnidiff-test--with-buffer-cleanup
+    (let* ((ab (generate-new-buffer " *omnidiff-review-after*"))
+           (_ (with-current-buffer ab (insert "y\n")))
+           (jd (omnidiff-file-json-diff
+                (omnidiff-test--make-file
+                 :path "a.txt" :before-hunks (list (omnidiff-test--make-hunk 'update 0 0 0 1))
+                 :after-hunks (list (omnidiff-test--make-hunk 'update 0 0 0 1)))))
+           (s (omnidiff-dual-open :before-source "x\n" :after-buffer ab :editable-after t
+                                  :json-diff jd))
+           (actions '(("s" . omnidiff-dual-stage-file) ("U" . omnidiff-dual-unstage-file)
+                      ("C-c h" . omnidiff-dual-review-hunk)))
+           calls)
+      (cl-flet ((menu-commands ()
+                  (cl-loop for suffix in (transient-suffixes 'omnidiff-dual-menu)
+                           unless (oref suffix inactive) collect (oref suffix command))))
+        (with-current-buffer ab
+          (should (eq (key-binding (kbd "u")) #'omnidiff-dual-undo))
+          (dolist (action actions)
+            (should (eq (key-binding (kbd (car action))) (cdr action)))
+            (should-not (memq (cdr action) (menu-commands)))
+            (should-error (call-interactively (cdr action)) :type 'user-error))
+          (setf (omnidiff-dual--session-nav-callbacks s)
+                (list :stage-file (lambda (session) (push 'stage calls) session)
+                      :unstage-file (lambda () (push 'unstage calls) 'unstaged)
+                      :review-hunk (lambda (session) (push 'hunk calls) session)))
+          (dolist (action actions) (should (memq (cdr action) (menu-commands))))
+          (should (eq (call-interactively (key-binding (kbd "s"))) s))
+          (should (eq (call-interactively (key-binding (kbd "U"))) 'unstaged))
+          (should (eq (call-interactively (key-binding (kbd "C-c h"))) s))
+          (should (equal calls '(hunk unstage stage)))
+          (setf (plist-get (omnidiff-dual--session-nav-callbacks s) :stage-file) nil)
+          (should-not (memq #'omnidiff-dual-stage-file (menu-commands)))
+          (should (memq #'omnidiff-dual-unstage-file (menu-commands)))
+          (should-error (omnidiff-dual-stage-file) :type 'user-error)
+          (omnidiff-dual-toggle-edit)
+          (dolist (action actions)
+            (should-not (eq (key-binding (kbd (car action))) (cdr action)))
+            (should-not (memq (cdr action) (menu-commands))))
+          (dolist (key '("s" "U" "u"))
+            (should (eq (key-binding (kbd key)) #'self-insert-command))))))))
+
 (ert-deftest omnidiff-dual-test/header-line-remap-and-clickable-controls ()
   "Dual header-line remap, active/inactive faces, and clickable fold/minimap work."
   (omnidiff-test--with-temp-dir dir
@@ -715,12 +762,12 @@
              (fb (expand-file-name "after.txt" dir))
              (orig-width (frame-width (selected-frame)))
              (omnidiff-dual-layout 'auto)
-             (omnidiff-dual-min-width 100)
+             (omnidiff-dual-min-width (min 100 orig-width))
              (omnidiff-dual-fold-unchanged t)
              (omnidiff-dual-context-lines 1))
         (unwind-protect
             (progn
-              (set-frame-width (selected-frame) 140)
+              (omnidiff-test--set-frame-width (selected-frame) 140)
               (with-temp-file fa
                 (insert "old-head\n"
                         (mapconcat (lambda (i) (format "same-%d" i))
@@ -771,7 +818,7 @@
                     (should (eq (lookup-key (get-text-property 0 'keymap bs) [mouse-1])
                                 #'omnidiff-dual--mouse-expand-fold))))
                 ;; Minimap is clickable and stays visible on AFTER in single layout.
-                (omnidiff-dual-cycle-layout) ; dual -> single
+                (setf (omnidiff-dual--session-layout sess) 'single)
                 (omnidiff-dual--focus-side sess 'after)
                 (let ((mm (omnidiff-dual--render-minimap sess)))
                   (should mm)
@@ -783,7 +830,7 @@
                   (omnidiff-dual-quit))
                 (with-current-buffer user-after
                   (should-not (assq 'header-line face-remapping-alist)))))
-          (set-frame-width (selected-frame) orig-width))))))
+          (omnidiff-test--set-frame-width (selected-frame) orig-width))))))
 
 (ert-deftest omnidiff-dual-test/semantic-revert-16-patterns ()
   "Stop-by-stop semantic revert achieves exact BEFORE parity across 16 CLI patterns."
@@ -1065,7 +1112,7 @@
                   (omnidiff-dual-layout 'dual)
                   (orig-buf (generate-new-buffer " *omnidiff-tab-orig*"))
                   (tab2-buf (generate-new-buffer " *omnidiff-tab-other*")))
-              (set-frame-width (selected-frame) 140)
+              (omnidiff-test--set-frame-width (selected-frame) 140)
               (tab-bar-mode 1)
               ;; Ensure single starting tab with known buffer.
               (while (> (length (tab-bar-tabs (selected-frame))) 1)
@@ -1103,7 +1150,7 @@
           (while (> (length (tab-bar-tabs (selected-frame))) 1)
             (ignore-errors (tab-bar-close-tab)))
           (tab-bar-mode (if orig-tab-bar 1 -1))
-          (set-frame-width (selected-frame) orig-width))))))
+          (omnidiff-test--set-frame-width (selected-frame) orig-width))))))
 
 (ert-deftest omnidiff-dual-test/find-stop-at-overlapping-multiline-preference ()
   "`omnidiff-dual--find-stop-at' picks narrower nested multi-line stop over enclosing stop."
@@ -1337,7 +1384,7 @@
            (omnidiff-dual-fold-unchanged nil))
       (unwind-protect
           (progn
-            (set-frame-width (selected-frame) 140)
+            (omnidiff-test--set-frame-width (selected-frame) 140)
             (let* ((sess (omnidiff-dual-open :before-source (concat lines "\n")
                                              :after-source (concat lines "\n")
                                              :display-path "sync.py"
@@ -1374,7 +1421,7 @@
                     (should (= sl-col0 5))
                     (should (= sl-col0 sl-col1))
                     (should (= ws-col0 ws-col1)))))))
-        (set-frame-width (selected-frame) orig-width)))))
+        (omnidiff-test--set-frame-width (selected-frame) orig-width)))))
 
 (ert-deftest omnidiff-dual-test/dirty-visited-after-buf-promotion ()
   "Opening Dual with `:editable-after t' promotes a dirty visited AFTER buffer."
@@ -1734,7 +1781,7 @@
            (with-extra-src (concat (mapconcat #'identity with-extra-lines "\n") "\n")))
       (unwind-protect
           (progn
-            (set-frame-width (selected-frame) 140)
+            (omnidiff-test--set-frame-width (selected-frame) 140)
             ;; 1. Insertion-only diff: BEFORE has 0 hunks, AFTER has 1 insert at row 12.
             (let* ((jdiff-ins
                     (make-omnidiff-json-diff
@@ -1799,7 +1846,7 @@
                                                 (omnidiff-dual--pane sess 'after))
                                                12))))
               (omnidiff-dual-close sess nil)))
-        (set-frame-width (selected-frame) orig-width)))))
+        (omnidiff-test--set-frame-width (selected-frame) orig-width)))))
 
 (ert-deftest omnidiff-dual-test/moved-line-before-partial-delete-refusal ()
   "Reverting an unpaired partial BEFORE delete on a moved line refuses cleanly."
@@ -1873,7 +1920,7 @@
                    :summary 'modified)))
       (unwind-protect
           (progn
-            (set-frame-width (selected-frame) 140)
+            (omnidiff-test--set-frame-width (selected-frame) 140)
             (let* ((sess (omnidiff-dual-open :before-source b-src
                                              :after-source a-src
                                              :display-path "mm.py"
@@ -1916,7 +1963,7 @@
                       (should (plist-get (get-text-property (+ mm15-pos 15) 'face hl15)
                                          :underline))))))
               (omnidiff-dual-close sess nil)))
-        (set-frame-width (selected-frame) orig-width)))))
+        (omnidiff-test--set-frame-width (selected-frame) orig-width)))))
 
 (defun omnidiff-dual-test--overlays-by-kind (buf kind)
   "Return all `omnidiff-dual' overlays of KIND in BUF."
@@ -1928,6 +1975,22 @@
          (and (overlay-get ov 'omnidiff-dual-ov)
               (eq (overlay-get ov 'omnidiff-dual-kind) kind)))
        (overlays-in (point-min) (point-max))))))
+
+(defun omnidiff-dual-test--count-matches (regexp str)
+  "Return count of non-overlapping matches of REGEXP in STR."
+  (let ((count 0)
+        (pos 0))
+    (while (string-match regexp str pos)
+      (setq count (1+ count)
+            pos (match-end 0)))
+    count))
+
+(defun omnidiff-dual-test--make-bridge-click-event (win x y &optional w h)
+  "Construct a synthetic `mouse-1' click event on bridge WIN at (X, Y)."
+  (let ((click-xy (cons x y)))
+    (list 'mouse-1
+          (list win 1 click-xy 0 nil 1 click-xy
+                nil click-xy (cons (or w 48) (or h 320))))))
 
 (ert-deftest omnidiff-dual-test/link-map-blocks-slits-and-moves ()
   "Link blocks pair updates, anchored inline edits, pure slits, and moves cleanly."
@@ -1972,7 +2035,7 @@
                                      :after-source after-src
                                      :display-path "a.lua"
                                      :json-diff jdiff))
-           (blocks (omnidiff-dual--session-link-blocks sess)))
+           (blocks (omnidiff-dual--build-link-blocks sess)))
       (should blocks)
       ;; 1. Paired update on row 1 <-> row 1.
       (should (cl-some (lambda (b)
@@ -2032,7 +2095,6 @@
            (omnidiff-dual-layout 'dual)
            (omnidiff-dual-show-link-map t)
            (omnidiff-dual-link-map-width 6)
-           (omnidiff-dual-link-map-style 'band)
            (omnidiff-dual-link-map-line-numbers 'outer)
            (omnidiff-dual-fold-unchanged nil)
            (before-src (concat "line0\n"
@@ -2064,7 +2126,7 @@
                   #'omnidiff-dual-toggle-link-map))
       (unwind-protect
           (progn
-            (set-frame-width (selected-frame) 140)
+            (omnidiff-test--set-frame-width (selected-frame) 140)
             (cl-letf (((symbol-function 'omnidiff-dual--link-map-capable-p) (lambda () t))
                       ((symbol-function 'omnidiff-dual--link-map-bridge-metrics)
                        (lambda (_w) (list 48 320 16)))
@@ -2100,11 +2162,10 @@
                 (should (= (length (window-list)) 3))
                 (should (window-dedicated-p mwin))
                 (should (window-parameter mwin 'no-other-window))
-                ;; 2. Band washes, borders, slits, and right-margin line numbers applied.
-                (should (> (length (omnidiff-dual-test--overlays-by-kind bb 'link-block)) 0))
-                (should (> (length (omnidiff-dual-test--overlays-by-kind bb 'link-edge)) 0))
-                (should (> (length (omnidiff-dual-test--overlays-by-kind ab 'link-block)) 0))
-                ;; Token overlays remain untouched and non-extending.
+                ;; 2. The bridge never paints source lines or replaces tokens.
+                (dolist (buf (list bb ab))
+                  (dolist (kind '(link-block link-edge link-slit))
+                    (should-not (omnidiff-dual-test--overlays-by-kind buf kind))))
                 (should (> (length (omnidiff-test--token-overlays ab)) 0))
                 ;; 3. Render SVG synchronously and inspect Bezier geometry + hitboxes.
                 (omnidiff-dual--update-link-map sess t)
@@ -2145,13 +2206,13 @@
                   (should (omnidiff-dual-toggle-link-map)))
                 (should (window-live-p (omnidiff-dual--session-bridge-win sess)))
                 (should (= (length (window-list)) 3))
-                ;; 6. `v' cycles to single -> tears down bridge; `v' back -> restores 3 panes.
-                (with-current-buffer ab
-                  (should (eq (omnidiff-dual-cycle-layout) 'single)))
+                ;; 6. Single layout tears down the bridge; dual restores it.
+                (setf (omnidiff-dual--session-layout sess) 'single)
+                (omnidiff-dual--apply-layout sess)
                 (should-not (omnidiff-dual--session-bridge-win sess))
                 (should (= (length (window-list)) 1))
-                (with-current-buffer ab
-                  (should (eq (omnidiff-dual-cycle-layout) 'dual)))
+                (setf (omnidiff-dual--session-layout sess) 'dual)
+                (omnidiff-dual--apply-layout sess)
                 (should (window-live-p (omnidiff-dual--session-bridge-win sess)))
                 (should (= (length (window-list)) 3))
                 ;; 7. `q' teardown kills bridge buffer, cancels timer, cleans all overlays.
@@ -2161,7 +2222,7 @@
                   (should-not (buffer-live-p live-mbuf))
                   (should-not (omnidiff-dual--session-link-map-timer sess))
                   (should-not (memq sess omnidiff-dual--sessions))))))
-        (set-frame-width (selected-frame) orig-width)))))
+        (omnidiff-test--set-frame-width (selected-frame) orig-width)))))
 
 (ert-deftest omnidiff-dual-test/link-map-tty-degrades-gracefully ()
   "On TTY/non-SVG displays, link map stays dormant and `L' toggles safely."
@@ -2178,7 +2239,7 @@
                            :hunks (list (omnidiff-test--make-hunk 'update 0 4 0 5))))))
       (unwind-protect
           (progn
-            (set-frame-width (selected-frame) 140)
+            (omnidiff-test--set-frame-width (selected-frame) 140)
             (cl-letf (((symbol-function 'omnidiff-dual--link-map-capable-p) (lambda () nil)))
               (let ((sess (omnidiff-dual-open :before-source "x = 1\n"
                                               :after-source "x = 2\n"
@@ -2194,7 +2255,7 @@
                   (should (omnidiff-dual-toggle-link-map)))
                 (should (= (length (window-list)) 2))
                 (omnidiff-dual-close sess nil))))
-        (set-frame-width (selected-frame) orig-width)))))
+        (omnidiff-test--set-frame-width (selected-frame) orig-width)))))
 
 (ert-deftest omnidiff-dual-test/link-map-bridge-chrome-fringe-and-divider ()
   "Bridge preserves thin mode-line/header heights, outer right fringe, and divider width."
@@ -2225,7 +2286,7 @@
            (orig-face-attr (symbol-function 'face-attribute)))
       (unwind-protect
           (progn
-            (set-frame-width (selected-frame) 140)
+            (omnidiff-test--set-frame-width (selected-frame) 140)
             (setq-default mode-line-format "")
             (cl-letf (((symbol-function 'omnidiff-dual--link-map-capable-p) (lambda () t))
                       ((symbol-function 'face-attribute)
@@ -2268,15 +2329,13 @@
                 (with-current-buffer user-after
                   (should-not (assq 'header-line-inactive face-remapping-alist))))))
         (setq-default mode-line-format orig-ml)
-        (set-frame-width (selected-frame) orig-width)))))
+        (omnidiff-test--set-frame-width (selected-frame) orig-width)))))
 
-(ert-deftest omnidiff-dual-test/link-map-default-frame-style-and-cycling ()
-  "Default `frame' link style draws 1px borders + ribbons with zero interior wash."
+(ert-deftest omnidiff-dual-test/link-map-brackets-stay-in-bridge ()
+  "Enabling the bridge builds SVG brackets without painting the source panes."
   (omnidiff-test--with-buffer-cleanup
-    (let* ((orig-width (frame-width (selected-frame)))
-           (orig-style omnidiff-dual-link-map-style)
-           (omnidiff-dual-layout 'dual)
-           (omnidiff-dual-show-link-map t)
+    (let* ((omnidiff-dual-layout 'dual)
+           (omnidiff-dual-show-link-map nil)
            (omnidiff-dual-link-map-width 6)
            (omnidiff-dual-fold-unchanged nil)
            (jdiff (make-omnidiff-json-diff
@@ -2285,42 +2344,527 @@
                             :hunks (list (omnidiff-test--make-hunk 'update 1 4 1 5)))
                    :after (make-omnidiff-json-side
                            :path "f.py"
-                           :hunks (list (omnidiff-test--make-hunk 'update 1 4 1 5))))))
-      (should (eq (default-value 'omnidiff-dual-link-map-style) 'frame))
+                           :hunks (list (omnidiff-test--make-hunk 'update 1 4 1 5)))))
+           (created-svgs nil))
+      (cl-letf (((symbol-function 'omnidiff-dual--link-map-capable-p) (lambda () t))
+                ((symbol-function 'omnidiff-dual--link-map-bridge-metrics)
+                 (lambda (_w) (list 48 320 16)))
+                ((symbol-function 'omnidiff-dual--measure-pane-geometry)
+                 (lambda (pane _bridge-top)
+                   (let* ((buf (omnidiff-dual--pane-buf pane))
+                          (starts (omnidiff-dual--pane-line-starts pane))
+                          (n (omnidiff-dual--logical-line-count buf starts)))
+                     (list :buf buf :win (omnidiff-dual--pane-win pane)
+                           :starts starts :starts-len (length starts)
+                           :safe-starts t :num-lines n
+                           :pmax (with-current-buffer buf (point-max))
+                           :y-off 0 :win-h 320 :ws 1
+                           :we (with-current-buffer buf (point-max))
+                           :top-row 0 :bot-row (max 0 (1- n))
+                           :top-y 0 :bot-y-end (* n 16) :line-h 16))))
+                ((symbol-function 'omnidiff-dual--link-row-y)
+                 (lambda (_geom row edge)
+                   (+ (* row 16) (if (eq edge 'bot) 16 0))))
+                ((symbol-function 'omnidiff-dual--link-map-create-svg-image)
+                 (lambda (svg)
+                   (push svg created-svgs)
+                   (list 'image :type 'svg :data svg :scale 1 :ascent 0 :margin 0))))
+        (let* ((sess (omnidiff-dual-open :before-source "a = 0\nx = 1\n"
+                                         :after-source "a = 0\nx = 2\n"
+                                         :display-path "f.py"
+                                         :json-diff jdiff))
+               (bb (omnidiff-dual-session-before-buf sess))
+               (ab (omnidiff-dual-session-after-buf sess)))
+          (should-not (omnidiff-dual--session-link-blocks sess))
+          (with-current-buffer ab (should (omnidiff-dual-toggle-link-map)))
+          (should (omnidiff-dual--session-link-blocks sess))
+          (omnidiff-dual--update-link-map sess t)
+          (dolist (buf (list bb ab))
+            (dolist (kind '(link-block link-edge link-slit))
+              (should-not (omnidiff-dual-test--overlays-by-kind buf kind))))
+          (let ((svg (car created-svgs)))
+            (should svg)
+            (should (> (omnidiff-dual-test--count-matches "<rect\\b" svg) 1))
+            (should (string-search "height=\"1.2\"" svg)))
+          (omnidiff-dual-close sess nil))))))
+
+(ert-deftest omnidiff-dual-test/link-map-inline-edits-no-false-counterpart-box ()
+  "Inline anchored edits set `inline-p'/`*-touched-p', skip false boxes, and draw SVG threads."
+  (omnidiff-test--with-buffer-cleanup
+    (let* ((orig-width (frame-width (selected-frame)))
+           (omnidiff-dual-layout 'dual)
+           (omnidiff-dual-show-link-map t)
+           (omnidiff-dual-link-map-width 6)
+           (omnidiff-dual-fold-unchanged nil)
+           (before-src (concat "const header = true;\n"
+                               "const path = \"/exportScheduleTask\";\n"
+                               "const middle = true;\n"
+                               "const url = \"/importReport\";\n"
+                               "const footer = true;\n"))
+           (after-src  (concat "const header = true;\n"
+                               "const path = \"/exportSchedule\";\n"
+                               "const middle = true;\n"
+                               "const url = \"/importReportJob\";\n"
+                               "const footer = true;\n"))
+           (jdiff (make-omnidiff-json-diff
+                   :before (make-omnidiff-json-side
+                            :path "routes.js"
+                            :hunks (list (omnidiff-test--make-hunk 'delete 1 29 1 33)))
+                   :after (make-omnidiff-json-side
+                           :path "routes.js"
+                           :hunks (list (omnidiff-test--make-hunk 'insert 3 26 3 29)))))
+           (created-svgs nil))
       (unwind-protect
           (progn
-            (setq omnidiff-dual-link-map-style 'frame)
-            (set-frame-width (selected-frame) 140)
-            (cl-letf (((symbol-function 'omnidiff-dual--link-map-capable-p) (lambda () t)))
-              (let* ((sess (omnidiff-dual-open :before-source "a = 0\nx = 1\n"
-                                               :after-source "a = 0\nx = 2\n"
-                                               :display-path "f.py"
+            (omnidiff-test--set-frame-width (selected-frame) 140)
+            (cl-letf (((symbol-function 'omnidiff-dual--link-map-capable-p) (lambda () t))
+                      ((symbol-function 'omnidiff-dual--link-map-bridge-metrics)
+                       (lambda (_w) (list 48 320 16)))
+                      ((symbol-function 'omnidiff-dual--measure-pane-geometry)
+                       (lambda (pane _bridge-top)
+                         (let* ((buf (omnidiff-dual--pane-buf pane))
+                                (starts (omnidiff-dual--pane-line-starts pane))
+                                (n (omnidiff-dual--logical-line-count buf starts)))
+                           (list :buf buf :win (omnidiff-dual--pane-win pane)
+                                 :starts starts :starts-len (length starts)
+                                 :safe-starts t :num-lines n
+                                 :pmax (with-current-buffer buf (point-max))
+                                 :y-off 0 :win-h 320 :ws 1
+                                 :we (with-current-buffer buf (point-max))
+                                 :top-row 0 :bot-row (max 0 (1- n))
+                                 :top-y 0 :bot-y-end (* n 16) :line-h 16))))
+                      ((symbol-function 'omnidiff-dual--link-row-y)
+                       (lambda (_geom row edge)
+                         (+ (* row 16) (if (eq edge 'bot) 16 0))))
+                      ((symbol-function 'omnidiff-dual--link-map-create-svg-image)
+                       (lambda (svg)
+                         (push svg created-svgs)
+                         (list 'image :type 'svg :data svg :scale 1 :ascent 0 :margin 0))))
+              (let* ((sess (omnidiff-dual-open :before-source before-src
+                                               :after-source after-src
+                                               :display-path "routes.js"
                                                :json-diff jdiff))
-                     (bb (omnidiff-dual-session-before-buf sess))
-                     (ab (omnidiff-dual-session-after-buf sess)))
-                ;; `frame': 1px borders present, NO full-line `link-block' wash.
-                (should (> (length (omnidiff-dual-test--overlays-by-kind bb 'link-edge)) 0))
-                (should (> (length (omnidiff-dual-test--overlays-by-kind ab 'link-edge)) 0))
-                (should-not (omnidiff-dual-test--overlays-by-kind bb 'link-block))
-                (should-not (omnidiff-dual-test--overlays-by-kind ab 'link-block))
-                ;; Cycle to `band': both `link-block' wash and `link-edge' borders appear.
-                (with-current-buffer ab
-                  (should (eq (omnidiff-dual-cycle-link-map-style) 'band)))
-                (should (> (length (omnidiff-dual-test--overlays-by-kind ab 'link-block)) 0))
-                (should (> (length (omnidiff-dual-test--overlays-by-kind ab 'link-edge)) 0))
-                ;; Cycle to `ribbon-only': neither `link-block' nor `link-edge' in code panes.
-                (with-current-buffer ab
-                  (should (eq (omnidiff-dual-cycle-link-map-style) 'ribbon-only)))
-                (should-not (omnidiff-dual-test--overlays-by-kind ab 'link-block))
-                (should-not (omnidiff-dual-test--overlays-by-kind ab 'link-edge))
-                ;; Cycle back to `frame'.
-                (with-current-buffer ab
-                  (should (eq (omnidiff-dual-cycle-link-map-style) 'frame)))
-                (should-not (omnidiff-dual-test--overlays-by-kind ab 'link-block))
-                (should (> (length (omnidiff-dual-test--overlays-by-kind ab 'link-edge)) 0))
+                     (blocks (omnidiff-dual--session-link-blocks sess))
+                     (del-blk (cl-find 'delete blocks :key #'omnidiff-dual--link-block-op))
+                     (ins-blk (cl-find 'insert blocks :key #'omnidiff-dual--link-block-op)))
+                ;; 1. Semantic block flags for unpaired inline delete & inline insert.
+                (should (= (length blocks) 2))
+                (should del-blk)
+                (should (= (omnidiff-dual--link-block-b0 del-blk) 1))
+                (should (= (omnidiff-dual--link-block-b1 del-blk) 2))
+                (should (= (omnidiff-dual--link-block-a0 del-blk) 1))
+                (should (= (omnidiff-dual--link-block-a1 del-blk) 2))
+                (should (omnidiff-dual--link-block-inline-p del-blk))
+                (should (omnidiff-dual--link-block-b-touched-p del-blk))
+                (should-not (omnidiff-dual--link-block-a-touched-p del-blk))
+                (should ins-blk)
+                (should (= (omnidiff-dual--link-block-b0 ins-blk) 3))
+                (should (= (omnidiff-dual--link-block-b1 ins-blk) 4))
+                (should (= (omnidiff-dual--link-block-a0 ins-blk) 3))
+                (should (= (omnidiff-dual--link-block-a1 ins-blk) 4))
+                (should (omnidiff-dual--link-block-inline-p ins-blk))
+                (should-not (omnidiff-dual--link-block-b-touched-p ins-blk))
+                (should (omnidiff-dual--link-block-a-touched-p ins-blk))
+                ;; 2. SVG threads join the touched and untouched anchor dots.
+                (omnidiff-dual--update-link-map sess t)
+                (let ((svg (car created-svgs)))
+                  (should svg)
+                  (should (string-search "<circle" svg))
+                  (should (string-search "fill=\"none\"" svg))
+                  (should (string-search " C " svg)))
                 (omnidiff-dual-close sess nil))))
-        (setq omnidiff-dual-link-map-style orig-style)
-        (set-frame-width (selected-frame) orig-width)))))
+        (omnidiff-test--set-frame-width (selected-frame) orig-width)))))
+
+(ert-deftest omnidiff-dual-test/link-map-merged-substops-focus-and-click ()
+  "Adjacent same-op rows merge with preserved sub-stops, active spotlight, and per-row clicks."
+  (omnidiff-test--with-buffer-cleanup
+    (let* ((orig-width (frame-width (selected-frame)))
+           (omnidiff-dual-layout 'dual)
+           (omnidiff-dual-show-link-map t)
+           (omnidiff-dual-link-map-width 6)
+           (omnidiff-dual-fold-unchanged nil)
+           ;; Short 2-nonws-byte skeletons ("a=", "b=") anchor both rows so engine
+           ;; emits 2 separate stops while keeping `inline-p' nil (< 4 skeleton bytes).
+           (before-src (concat "top\n"
+                               "a = old_alpha_value\n"
+                               "b = old_beta_value\n"
+                               "bot\n"))
+           (after-src  (concat "top\n"
+                               "a = new_alpha_value\n"
+                               "b = new_beta_value\n"
+                               "bot\n"))
+           (jdiff (make-omnidiff-json-diff
+                   :before (make-omnidiff-json-side
+                            :path "pair.py"
+                            :hunks (list (omnidiff-test--make-hunk 'update 1 4 1 19)
+                                         (omnidiff-test--make-hunk 'update 2 4 2 18)))
+                   :after (make-omnidiff-json-side
+                           :path "pair.py"
+                           :hunks (list (omnidiff-test--make-hunk 'update 1 4 1 19)
+                                        (omnidiff-test--make-hunk 'update 2 4 2 18)))))
+           (created-svgs nil))
+      (unwind-protect
+          (progn
+            (omnidiff-test--set-frame-width (selected-frame) 140)
+            (cl-letf (((symbol-function 'omnidiff-dual--link-map-capable-p) (lambda () t))
+                      ((symbol-function 'omnidiff-dual--link-map-bridge-metrics)
+                       (lambda (_w) (list 48 320 16)))
+                      ((symbol-function 'omnidiff-dual--measure-pane-geometry)
+                       (lambda (pane _bridge-top)
+                         (let* ((buf (omnidiff-dual--pane-buf pane))
+                                (starts (omnidiff-dual--pane-line-starts pane))
+                                (n (omnidiff-dual--logical-line-count buf starts)))
+                           (list :buf buf :win (omnidiff-dual--pane-win pane)
+                                 :starts starts :starts-len (length starts)
+                                 :safe-starts t :num-lines n
+                                 :pmax (with-current-buffer buf (point-max))
+                                 :y-off 0 :win-h 320 :ws 1
+                                 :we (with-current-buffer buf (point-max))
+                                 :top-row 0 :bot-row (max 0 (1- n))
+                                 :top-y 0 :bot-y-end (* n 16) :line-h 16))))
+                      ((symbol-function 'omnidiff-dual--link-row-y)
+                       (lambda (_geom row edge)
+                         (+ (* row 16) (if (eq edge 'bot) 16 0))))
+                      ((symbol-function 'omnidiff-dual--link-map-create-svg-image)
+                       (lambda (svg)
+                         (push svg created-svgs)
+                         (list 'image :type 'svg :data svg :scale 1 :ascent 0 :margin 0))))
+              (let* ((sess (omnidiff-dual-open :before-source before-src
+                                               :after-source after-src
+                                               :display-path "pair.py"
+                                               :json-diff jdiff))
+                     (ab (omnidiff-dual-session-after-buf sess))
+                     (mwin (omnidiff-dual--session-bridge-win sess))
+                     (stops (omnidiff-dual--session-stops sess))
+                     (blocks (omnidiff-dual--session-link-blocks sess))
+                     (blk (car blocks))
+                     svg1 svg2)
+                ;; 1. Two adjacent update stops merge into 1 link-block preserving both sub-stops.
+                (should (= (length stops) 2))
+                (should (= (length blocks) 1))
+                (should (eq (omnidiff-dual--link-block-op blk) 'update))
+                (should (= (omnidiff-dual--link-block-b0 blk) 1))
+                (should (= (omnidiff-dual--link-block-b1 blk) 3))
+                (should (= (omnidiff-dual--link-block-a0 blk) 1))
+                (should (= (omnidiff-dual--link-block-a1 blk) 3))
+                (should (= (length (omnidiff-dual--link-block-stops blk)) 2))
+                ;; 2. Stepping between stop 1 and stop 2 keeps merged block active & shifts spotlight.
+                (should (= (omnidiff-dual--session-stop-index sess) 1))
+                (should (= (car (omnidiff-dual--link-block-active-substop blk 1)) 1))
+                (omnidiff-dual--update-link-map sess t)
+                (setq svg1 (car created-svgs))
+                (with-current-buffer ab
+                  (omnidiff-dual-next-change))
+                (should (= (omnidiff-dual--session-stop-index sess) 2))
+                (should (= (car (omnidiff-dual--link-block-active-substop blk 2)) 2))
+                (omnidiff-dual--update-link-map sess t)
+                (setq svg2 (car created-svgs))
+                (should svg1)
+                (should svg2)
+                (should-not (equal svg1 svg2))
+                ;; 3. Clicking row 1's Y (24px) jumps to stop 1; row 2's Y (40px) jumps to stop 2.
+                (let ((w (omnidiff-dual--session-link-map-w sess))
+                      (h (omnidiff-dual--session-link-map-h sess)))
+                  (omnidiff-dual--link-map-click
+                   (omnidiff-dual-test--make-bridge-click-event mwin (/ w 2) 24.0 w h))
+                  (should (= (omnidiff-dual--session-stop-index sess) 1))
+                  (omnidiff-dual--link-map-click
+                   (omnidiff-dual-test--make-bridge-click-event mwin (/ w 2) 40.0 w h))
+                  (should (= (omnidiff-dual--session-stop-index sess) 2)))
+                (omnidiff-dual-close sess nil))))
+        (omnidiff-test--set-frame-width (selected-frame) orig-width)))))
+
+(ert-deftest omnidiff-dual-test/link-map-complementary-gap-coalescing ()
+  "Unanchored 1-sided delete and 1-sided insert in the same gap coalesce into an `update'."
+  (omnidiff-test--with-buffer-cleanup
+    (let* ((before-src "anchor_top()\nold_replaced_line()\nanchor_bot()\n")
+           (after-src  "anchor_top()\nnew_replaced_line()\nanchor_bot()\n")
+           (jdiff (make-omnidiff-json-diff
+                   :before (make-omnidiff-json-side
+                            :path "gap.py"
+                            :hunks (list (omnidiff-test--make-hunk 'delete 1 0 1 19)))
+                   :after (make-omnidiff-json-side
+                           :path "gap.py"
+                           :hunks (list (omnidiff-test--make-hunk 'insert 1 0 1 19)))))
+           (sess (omnidiff-dual-open :before-source before-src
+                                     :after-source after-src
+                                     :display-path "gap.py"
+                                     :json-diff jdiff))
+           (del-stop (make-omnidiff-change-stop
+                      :index 1 :side 'before :operation 'delete
+                      :range (make-omnidiff-json-range
+                              :start-row 1 :start-col 0 :end-row 1 :end-col 19)
+                      :counterpart-side 'after :counterpart-range nil))
+           (ins-stop (make-omnidiff-change-stop
+                      :index 2 :side 'after :operation 'insert
+                      :range (make-omnidiff-json-range
+                              :start-row 1 :start-col 0 :end-row 1 :end-col 19)
+                      :counterpart-side 'before :counterpart-range nil)))
+      (setf (omnidiff-dual--session-stops sess) (list del-stop ins-stop))
+      (let* ((blocks (omnidiff-dual--build-link-blocks sess))
+             (blk (car blocks)))
+        (should (= (length blocks) 1))
+        (should (eq (omnidiff-dual--link-block-op blk) 'update))
+        (should (= (omnidiff-dual--link-block-b0 blk) 1))
+        (should (= (omnidiff-dual--link-block-b1 blk) 2))
+        (should (= (omnidiff-dual--link-block-a0 blk) 1))
+        (should (= (omnidiff-dual--link-block-a1 blk) 2))
+        (should (omnidiff-dual--link-block-b-touched-p blk))
+        (should (omnidiff-dual--link-block-a-touched-p blk))
+        (should (= (length (omnidiff-dual--link-block-stops blk)) 2))
+        (should (omnidiff-dual--link-block-active-substop blk 1))
+        (should (omnidiff-dual--link-block-active-substop blk 2)))
+      (omnidiff-dual-close sess nil))))
+
+(ert-deftest omnidiff-dual-test/link-map-moves-filtering-dashed-portals-and-keys ()
+  "Move filtering, dashed arcs, off-screen chevron portals, click jump, and `L'/`V' keys work."
+  (should (eq (keymap-lookup omnidiff-dual-mode-map "L") #'omnidiff-dual-toggle-link-map))
+  (should (eq (keymap-lookup omnidiff-dual-mode-map "V") #'omnidiff-dual-toggle-link-map-moves))
+  (should (= (default-value 'omnidiff-dual-link-map-min-move-bytes) 6))
+  (omnidiff-test--with-buffer-cleanup
+    (let* ((orig-width (frame-width (selected-frame)))
+           (orig-show-moves omnidiff-dual-link-map-show-moves)
+           (omnidiff-dual-layout 'dual)
+           (omnidiff-dual-show-link-map t)
+           (omnidiff-dual-link-map-width 6)
+           (omnidiff-dual-fold-unchanged nil)
+           (fillers (mapconcat (lambda (i) (format "keep_%02d = %d\n" i i))
+                               (number-sequence 0 39) ""))
+           (before-src (concat "call(a, b)\n"
+                               "def relocated_worker():\n"
+                               "    return 42\n"
+                               fillers))
+           (after-src  (concat "call(b, a)\n"
+                               fillers
+                               "def relocated_worker():\n"
+                               "    return 42\n"))
+           (jdiff (make-omnidiff-json-diff
+                   :before (make-omnidiff-json-side
+                            :path "mv.py"
+                            :hunks (list
+                                    ;; Trivial 1-byte same-row micro-move (must be filtered).
+                                    (omnidiff-test--make-hunk
+                                     'move 0 5 0 6
+                                     (make-omnidiff-json-range
+                                      :start-row 0 :start-col 8 :end-row 0 :end-col 9))
+                                    ;; Meaningful 2-line move from rows 1..2 to rows 41..42.
+                                    (omnidiff-test--make-hunk
+                                     'move 1 0 2 13
+                                     (make-omnidiff-json-range
+                                      :start-row 41 :start-col 0 :end-row 42 :end-col 13))))
+                   :after (make-omnidiff-json-side
+                           :path "mv.py"
+                           :hunks (list
+                                   (omnidiff-test--make-hunk
+                                    'move 0 8 0 9
+                                    (make-omnidiff-json-range
+                                     :start-row 0 :start-col 5 :end-row 0 :end-col 6))
+                                   (omnidiff-test--make-hunk
+                                    'move 41 0 42 13
+                                    (make-omnidiff-json-range
+                                     :start-row 1 :start-col 0 :end-row 2 :end-col 13))))))
+           (created-svgs nil)
+           (mock-w 48)
+           (mock-h 800)
+           (mock-bot-row 42))
+      (unwind-protect
+          (progn
+            (setq omnidiff-dual-link-map-show-moves t)
+            (omnidiff-test--set-frame-width (selected-frame) 140)
+            (cl-letf (((symbol-function 'omnidiff-dual--link-map-capable-p) (lambda () t))
+                      ((symbol-function 'omnidiff-dual--link-map-bridge-metrics)
+                       (lambda (_w) (list mock-w mock-h 16)))
+                      ((symbol-function 'omnidiff-dual--measure-pane-geometry)
+                       (lambda (pane _bridge-top)
+                         (let* ((buf (omnidiff-dual--pane-buf pane))
+                                (starts (omnidiff-dual--pane-line-starts pane))
+                                (n (omnidiff-dual--logical-line-count buf starts))
+                                (br (min mock-bot-row (max 0 (1- n)))))
+                           (list :buf buf :win (omnidiff-dual--pane-win pane)
+                                 :starts starts :starts-len (length starts)
+                                 :safe-starts t :num-lines n
+                                 :pmax (with-current-buffer buf (point-max))
+                                 :y-off 0 :win-h mock-h :ws 1
+                                 :we (with-current-buffer buf (point-max))
+                                 :top-row 0 :bot-row br
+                                 :top-y 0 :bot-y-end (* (1+ br) 16) :line-h 16))))
+                      ((symbol-function 'omnidiff-dual--link-row-y)
+                       (lambda (_geom row edge)
+                         (+ (* row 16) (if (eq edge 'bot) 16 0))))
+                      ((symbol-function 'omnidiff-dual--link-map-create-svg-image)
+                       (lambda (svg)
+                         (push svg created-svgs)
+                         (list 'image :type 'svg :data svg :scale 1 :ascent 0 :margin 0))))
+              (let* ((sess (omnidiff-dual-open :before-source before-src
+                                               :after-source after-src
+                                               :display-path "mv.py"
+                                               :json-diff jdiff))
+                     (ab (omnidiff-dual-session-after-buf sess))
+                     (mwin (omnidiff-dual--session-bridge-win sess))
+                     (blocks (omnidiff-dual--session-link-blocks sess))
+                     (move-blocks (cl-remove-if-not
+                                   (lambda (b) (eq (omnidiff-dual--link-block-op b) 'move))
+                                   blocks))
+                     (move-blk (car move-blocks))
+                     (move-idx (and move-blk (omnidiff-dual--link-block-stop-index move-blk))))
+                ;; 1. Micro-move on row 0 is filtered out; full 2-line move is retained.
+                (should (= (length move-blocks) 1))
+                (should (= (omnidiff-dual--link-block-b0 move-blk) 1))
+                (should (= (omnidiff-dual--link-block-b1 move-blk) 3))
+                (should (= (omnidiff-dual--link-block-a0 move-blk) 41))
+                (should (= (omnidiff-dual--link-block-a1 move-blk) 43))
+                ;; 2. On-screen move renders dashed curve (`stroke-dasharray') and `V' toggles it.
+                (omnidiff-dual--update-link-map sess t)
+                (let ((svg-onscreen (car created-svgs)))
+                  (should svg-onscreen)
+                  (should (string-search "stroke-dasharray" svg-onscreen)))
+                (with-current-buffer ab
+                  (omnidiff-dual-toggle-link-map-moves))
+                (should-not omnidiff-dual-link-map-show-moves)
+                (omnidiff-dual--update-link-map sess t)
+                (let ((svg-hidden (car created-svgs)))
+                  (should svg-hidden)
+                  (should-not (string-search "stroke-dasharray" svg-hidden)))
+                (with-current-buffer ab
+                  (omnidiff-dual-toggle-link-map-moves))
+                (should omnidiff-dual-link-map-show-moves)
+                ;; 3. Off-screen counterpart clamps to portal chevron (`<polygon') & clicks jump.
+                (setq mock-h 160
+                      mock-bot-row 9)
+                (should-not (= (omnidiff-dual--session-stop-index sess) move-idx))
+                (omnidiff-dual--update-link-map sess t)
+                (let* ((svg-portal (car created-svgs))
+                       (hbs (omnidiff-dual--session-link-map-hitboxes sess))
+                       (hb (cl-find move-idx hbs :key (lambda (e) (nth 4 e)))))
+                  (should svg-portal)
+                  (should (string-search "stroke-dasharray" svg-portal))
+                  (should (string-search "<polygon" svg-portal))
+                  (should hb)
+                  ;; Portal hitbox Y is clamped inside the 160px viewport (not 656..688).
+                  (should (<= (max (nth 0 hb) (nth 1 hb) (nth 2 hb) (nth 3 hb)) (+ mock-h 4)))
+                  (let* ((w (omnidiff-dual--session-link-map-w sess))
+                         (h (omnidiff-dual--session-link-map-h sess))
+                         (mid-x (if (nth 6 hb) (* 0.5 (+ (nth 5 hb) (nth 6 hb))) (/ w 2)))
+                         (mid-y (/ (+ (nth 0 hb) (nth 1 hb) (nth 2 hb) (nth 3 hb)) 4.0)))
+                    (omnidiff-dual--link-map-click
+                     (omnidiff-dual-test--make-bridge-click-event mwin mid-x mid-y w h))
+                    (should (= (omnidiff-dual--session-stop-index sess) move-idx))))
+                ;; 4. Tall 48x600 bridge: clicking exact chevron (xp=41, yp=592) jumps
+                ;;    to `move-idx', and focusing it renders the active distance `<text' label.
+                (omnidiff-dual--goto-stop sess (nth 0 (omnidiff-dual--session-stops sess)) t)
+                (should-not (= (omnidiff-dual--session-stop-index sess) move-idx))
+                (setq mock-w 48
+                      mock-h 600
+                      mock-bot-row 36)
+                (omnidiff-dual--update-link-map sess t)
+                (let ((svg-tall (car created-svgs)))
+                  (should svg-tall)
+                  (should (string-search "<polygon" svg-tall))
+                  (should-not (string-search "<text " svg-tall)))
+                (omnidiff-dual--link-map-click
+                 (omnidiff-dual-test--make-bridge-click-event mwin 41 592 48 600))
+                (should (= (omnidiff-dual--session-stop-index sess) move-idx))
+                (omnidiff-dual--update-link-map sess t)
+                (let ((svg-active (car created-svgs)))
+                  (should svg-active)
+                  (should (string-search "<text " svg-active))
+                  (should (string-search "↓" svg-active)))
+                ;; 5. Narrow bridge (w=10 < 14): portal Bezier control X stays <= xp (1.5, not 5.0).
+                (setq mock-w 10)
+                (omnidiff-dual--update-link-map sess t)
+                (let ((svg-narrow (car created-svgs)))
+                  (should svg-narrow)
+                  (should (string-search "C 1.5 " svg-narrow))
+                  (should-not (string-search "C 5.0 " svg-narrow)))
+                (omnidiff-dual-close sess nil))))
+        (setq omnidiff-dual-link-map-show-moves orig-show-moves)
+        (omnidiff-test--set-frame-width (selected-frame) orig-width)))))
+
+(ert-deftest omnidiff-dual-test/link-map-fold-bridge-continuity ()
+  "Toggling `z' fold renders aligned fold-bridge continuity elements in the SVG."
+  (omnidiff-test--with-buffer-cleanup
+    (let* ((orig-width (frame-width (selected-frame)))
+           (omnidiff-dual-layout 'dual)
+           (omnidiff-dual-show-link-map t)
+           (omnidiff-dual-link-map-width 6)
+           (omnidiff-dual-fold-unchanged nil)
+           (omnidiff-dual-context-lines 2)
+           (base-lines (cl-loop for i from 1 to 20 collect (format "line_%02d = %d" i i)))
+           (after-lines (copy-sequence base-lines))
+           (created-svgs nil))
+      (setf (nth 0 after-lines) "line_01 = 999")
+      (setf (nth 19 after-lines) "line_20 = 999")
+      (let ((jdiff (make-omnidiff-json-diff
+                    :before (make-omnidiff-json-side
+                             :path "fold.py"
+                             :hunks (list (omnidiff-test--make-hunk 'update 0 10 0 11)
+                                          (omnidiff-test--make-hunk 'update 19 10 19 12)))
+                    :after (make-omnidiff-json-side
+                            :path "fold.py"
+                            :hunks (list (omnidiff-test--make-hunk 'update 0 10 0 13)
+                                         (omnidiff-test--make-hunk 'update 19 10 19 13))))))
+        (unwind-protect
+            (progn
+              (omnidiff-test--set-frame-width (selected-frame) 140)
+              (cl-letf (((symbol-function 'omnidiff-dual--link-map-capable-p) (lambda () t))
+                        ((symbol-function 'omnidiff-dual--link-map-bridge-metrics)
+                         (lambda (_w) (list 48 400 16)))
+                        ((symbol-function 'omnidiff-dual--measure-pane-geometry)
+                         (lambda (pane _bridge-top)
+                           (let* ((buf (omnidiff-dual--pane-buf pane))
+                                  (starts (omnidiff-dual--pane-line-starts pane))
+                                  (n (omnidiff-dual--logical-line-count buf starts)))
+                             (list :buf buf :win (omnidiff-dual--pane-win pane)
+                                   :starts starts :starts-len (length starts)
+                                   :safe-starts t :num-lines n
+                                   :pmax (with-current-buffer buf (point-max))
+                                   :y-off 0 :win-h 400 :ws 1
+                                   :we (with-current-buffer buf (point-max))
+                                   :top-row 0 :bot-row (max 0 (1- n))
+                                   :top-y 0 :bot-y-end (* n 16) :line-h 16))))
+                        ((symbol-function 'omnidiff-dual--link-row-y)
+                         (lambda (_geom row edge)
+                           (+ (* row 16) (if (eq edge 'bot) 16 0))))
+                        ((symbol-function 'omnidiff-dual--link-map-create-svg-image)
+                         (lambda (svg)
+                           (push svg created-svgs)
+                           (list 'image :type 'svg :data svg :scale 1 :ascent 0 :margin 0))))
+                (let* ((sess (omnidiff-dual-open
+                              :before-source (concat (string-join base-lines "\n") "\n")
+                              :after-source (concat (string-join after-lines "\n") "\n")
+                              :display-path "fold.py"
+                              :json-diff jdiff))
+                       (bb (omnidiff-dual-session-before-buf sess))
+                       (ab (omnidiff-dual-session-after-buf sess))
+                       svg-unfolded svg-folded svg-restored)
+                  ;; 1. Unfolded: no `'fold' overlays and no fold-continuity dashes.
+                  (should-not (omnidiff-dual-test--fold-overlays bb))
+                  (should-not (omnidiff-dual-test--fold-overlays ab))
+                  (omnidiff-dual--update-link-map sess t)
+                  (setq svg-unfolded (car created-svgs))
+                  (should svg-unfolded)
+                  (should-not (string-search "stroke-dasharray=\"2 2\"" svg-unfolded))
+                  ;; 2. Fold ON (`z'): both panes have aligned `'fold' overlays; SVG gains fold bridge.
+                  (with-current-buffer ab
+                    (omnidiff-dual-toggle-fold))
+                  (should (omnidiff-dual--session-fold-unchanged sess))
+                  (should (> (length (omnidiff-dual-test--fold-overlays bb)) 0))
+                  (should (> (length (omnidiff-dual-test--fold-overlays ab)) 0))
+                  (omnidiff-dual--update-link-map sess t)
+                  (setq svg-folded (car created-svgs))
+                  (should svg-folded)
+                  (should-not (equal svg-unfolded svg-folded))
+                  (should (string-search "stroke-dasharray=\"2 2\"" svg-folded))
+                  ;; 3. Fold OFF (`z'): fold-continuity elements disappear cleanly.
+                  (with-current-buffer ab
+                    (omnidiff-dual-toggle-fold))
+                  (should-not (omnidiff-dual--session-fold-unchanged sess))
+                  (omnidiff-dual--update-link-map sess t)
+                  (setq svg-restored (car created-svgs))
+                  (should svg-restored)
+                  (should-not (string-search "stroke-dasharray=\"2 2\"" svg-restored))
+                  (omnidiff-dual-close sess nil))))
+          (omnidiff-test--set-frame-width (selected-frame) orig-width))))))
 
 (ert-deftest omnidiff-dual-test/multiline-update-refinement-and-whole-updates-optout ()
   "Dual refines coarse multi-line `update' hunks into semantic stops unless `:whole-updates'."
@@ -2363,7 +2907,7 @@
            (bb (omnidiff-dual-session-before-buf sess))
            (ab (omnidiff-dual-session-after-buf sess))
            (stops (omnidiff-dual--session-stops sess))
-           (blocks (omnidiff-dual--session-link-blocks sess)))
+           (blocks (omnidiff-dual--build-link-blocks sess)))
       ;; Refined into 2 pure green `insert' stops & link-blocks; BEFORE stays clean.
       (should (= (length stops) 2))
       (should (cl-every (lambda (st) (eq (omnidiff-change-stop-operation st) 'insert)) stops))
@@ -2372,7 +2916,7 @@
       (should-not (omnidiff-test--token-overlays bb))
       (let ((a-toks (omnidiff-test--token-overlays ab)))
         (should (= (length a-toks) 2))
-        (should (cl-every (lambda (ov) (eq (overlay-get ov 'face) 'omnidiff-token-insert))
+        (should (cl-every (lambda (ov) (eq (overlay-get ov 'face) 'omnidiff-dual-token-insert))
                           a-toks)))
       (omnidiff-dual-close sess nil)
       ;; With `:whole-updates t', coarse multi-line `update' hunk stays unrefined.
@@ -2390,5 +2934,331 @@
                    1))
         (omnidiff-dual-close wsess nil)))))
 
+(ert-deftest omnidiff-dual-test/link-map-click-interior-beats-adjacent-padding ()
+  "Clicking inside a tall ribbon 2px above a 1-line ribbon's border keeps the tall stop."
+  (omnidiff-test--with-buffer-cleanup
+    (let* ((orig-width (frame-width (selected-frame)))
+           (omnidiff-dual-layout 'dual)
+           (omnidiff-dual-show-link-map t)
+           (omnidiff-dual-link-map-width 6)
+           (omnidiff-dual-fold-unchanged nil)
+           (before-src (concat "top = 0\n"
+                               "a1 = 1\na2 = 2\na3 = 3\na4 = 4\na5 = 5\na6 = 6\n"
+                               "b1 = old_val\n"
+                               "bot = 8\n"))
+           (after-src  (concat "top = 0\n"
+                               "a1 = 11\na2 = 22\na3 = 33\na4 = 44\na5 = 55\na6 = 66\n"
+                               "b1 = new_val\n"
+                               "bot = 8\n"))
+           (jdiff (make-omnidiff-json-diff
+                   :before (make-omnidiff-json-side
+                            :path "adj.py"
+                            :hunks (list (omnidiff-test--make-hunk 'update 1 0 6 6)
+                                         (omnidiff-test--make-hunk 'update 7 5 7 12)))
+                   :after (make-omnidiff-json-side
+                           :path "adj.py"
+                           :hunks (list (omnidiff-test--make-hunk 'update 1 0 6 7)
+                                        (omnidiff-test--make-hunk 'update 7 5 7 12))))))
+      (unwind-protect
+          (progn
+            (omnidiff-test--set-frame-width (selected-frame) 140)
+            (cl-letf (((symbol-function 'omnidiff-dual--link-map-capable-p) (lambda () t))
+                      ((symbol-function 'omnidiff-dual--link-map-bridge-metrics)
+                       (lambda (_w) (list 48 320 16)))
+                      ((symbol-function 'omnidiff-dual--measure-pane-geometry)
+                       (lambda (pane _bridge-top)
+                         (let* ((buf (omnidiff-dual--pane-buf pane))
+                                (starts (omnidiff-dual--pane-line-starts pane))
+                                (n (omnidiff-dual--logical-line-count buf starts)))
+                           (list :buf buf :win (omnidiff-dual--pane-win pane)
+                                 :starts starts :starts-len (length starts)
+                                 :safe-starts t :num-lines n
+                                 :pmax (with-current-buffer buf (point-max))
+                                 :y-off 0 :win-h 320 :ws 1
+                                 :we (with-current-buffer buf (point-max))
+                                 :top-row 0 :bot-row (max 0 (1- n))
+                                 :top-y 0 :bot-y-end (* n 16) :line-h 16))))
+                      ((symbol-function 'omnidiff-dual--link-row-y)
+                       (lambda (_geom row edge)
+                         (+ (* row 16) (if (eq edge 'bot) 16 0))))
+                      ((symbol-function 'omnidiff-dual--link-map-create-svg-image)
+                       (lambda (svg)
+                         (list 'image :type 'svg :data svg :scale 1 :ascent 0 :margin 0))))
+              (let* ((sess (omnidiff-dual-open :before-source before-src
+                                               :after-source after-src
+                                               :display-path "adj.py"
+                                               :json-diff jdiff
+                                               :whole-updates t))
+                     (mwin (omnidiff-dual--session-bridge-win sess))
+                     (w (omnidiff-dual--session-link-map-w sess))
+                     (h (omnidiff-dual--session-link-map-h sess)))
+                (should (= (length (omnidiff-dual--session-stops sess)) 2))
+                (omnidiff-dual--update-link-map sess t)
+                ;; Focus stop 2 (1-line ribbon at y=112.5..127.5) first.
+                (omnidiff-dual--goto-stop sess (nth 1 (omnidiff-dual--session-stops sess)) t)
+                (should (= (omnidiff-dual--session-stop-index sess) 2))
+                ;; Click at y=110.5: strictly inside stop 1 (16.5..111.5) and 2px above stop 2.
+                (omnidiff-dual--link-map-click
+                 (omnidiff-dual-test--make-bridge-click-event mwin (/ w 2) 110.5 w h))
+                (should (= (omnidiff-dual--session-stop-index sess) 1))
+                ;; Clicking inside stop 2 (y=120.0) selects stop 2.
+                (omnidiff-dual--link-map-click
+                 (omnidiff-dual-test--make-bridge-click-event mwin (/ w 2) 120.0 w h))
+                (should (= (omnidiff-dual--session-stop-index sess) 2))
+                (omnidiff-dual-close sess nil))))
+        (omnidiff-test--set-frame-width (selected-frame) orig-width)))))
+
+(ert-deftest omnidiff-dual-test/link-map-blank-last-fold-snap-and-live-edit-guard ()
+  "Blank-last-line fold pairs and snaps hidden moves; live-edit mutation redraws safely."
+  (omnidiff-test--with-buffer-cleanup
+    (let* ((orig-width (frame-width (selected-frame)))
+           (omnidiff-dual-layout 'dual)
+           (omnidiff-dual-show-link-map t)
+           (omnidiff-dual-link-map-width 6)
+           (omnidiff-dual-fold-unchanged nil)
+           (omnidiff-dual-context-lines 2)
+           (omnidiff-dual-live-update nil)
+           (base-lines (cl-loop for i from 1 to 20 collect (format "line_%02d = %d" i i)))
+           (after-lines (copy-sequence base-lines))
+           (bbuf (generate-new-buffer " *omnidiff-blank-fold-b*"))
+           (abuf (generate-new-buffer " *omnidiff-blank-fold-a*"))
+           (created-svgs nil))
+      ;; Row 16 (last line of folded run 3..16) is blank.
+      (setf (nth 16 base-lines) ""
+            (nth 16 after-lines) ""
+            (nth 0 after-lines) "line_01 = 999"
+            (nth 19 after-lines) "line_20 = 999")
+      (with-current-buffer bbuf (insert (string-join base-lines "\n") "\n"))
+      (with-current-buffer abuf (insert (string-join after-lines "\n") "\n"))
+      (let ((jdiff (make-omnidiff-json-diff
+                    :before (make-omnidiff-json-side
+                             :path "blank_fold.py"
+                             :hunks (list (omnidiff-test--make-hunk 'update 0 10 0 11)
+                                          (omnidiff-test--make-hunk 'update 19 10 19 12)))
+                    :after (make-omnidiff-json-side
+                            :path "blank_fold.py"
+                            :hunks (list (omnidiff-test--make-hunk 'update 0 10 0 13)
+                                         (omnidiff-test--make-hunk 'update 19 10 19 13))))))
+        (unwind-protect
+            (progn
+              (omnidiff-test--set-frame-width (selected-frame) 140)
+              (cl-letf (((symbol-function 'omnidiff-dual--link-map-capable-p) (lambda () t))
+                        ((symbol-function 'omnidiff-dual--link-map-bridge-metrics)
+                         (lambda (_w) (list 48 400 16)))
+                        ((symbol-function 'omnidiff-dual--measure-pane-geometry)
+                         (lambda (pane _bridge-top)
+                           (let* ((buf (omnidiff-dual--pane-buf pane))
+                                  (starts (omnidiff-dual--pane-line-starts pane))
+                                  (pmax (with-current-buffer buf (point-max)))
+                                  (slen (length starts))
+                                  (safe (<= (aref starts (1- slen)) pmax))
+                                  (n (omnidiff-dual--logical-line-count buf starts)))
+                             (list :buf buf :win (omnidiff-dual--pane-win pane)
+                                   :starts starts :starts-len slen
+                                   :safe-starts safe :num-lines n
+                                   :pmax pmax :y-off 0 :win-h 400 :ws 1 :we pmax
+                                   :top-row 0 :bot-row (max 0 (1- n))
+                                   :top-y 0 :bot-y-end (* n 16) :line-h 16))))
+                        ((symbol-function 'omnidiff-dual--link-row-y)
+                         (lambda (_geom row edge)
+                           (+ (* row 16) (if (eq edge 'bot) 16 0))))
+                        ((symbol-function 'omnidiff-dual--link-map-create-svg-image)
+                         (lambda (svg)
+                           (push svg created-svgs)
+                           (list 'image :type 'svg :data svg :scale 1 :ascent 0 :margin 0))))
+                (let* ((sess (omnidiff-dual-open :before-buffer bbuf
+                                                 :after-buffer abuf
+                                                 :display-path "blank_fold.py"
+                                                 :json-diff jdiff
+                                                 :editable-after t)))
+                  ;; 1. Fold ON: blank-last-line fold pairs cleanly across panes.
+                  (with-current-buffer abuf
+                    (omnidiff-dual-toggle-fold))
+                  (should (omnidiff-dual--session-fold-unchanged sess))
+                  (should (> (length (omnidiff-dual-test--fold-overlays bbuf)) 0))
+                  (should (> (length (omnidiff-dual-test--fold-overlays abuf)) 0))
+                  ;; 2. Move ending on blank folded row 16 (`b0=15, b1=17') snaps to banner center (56.0).
+                  (let ((mv (make-omnidiff-dual--link-block
+                             :op 'move :b0 15 :b1 17 :a0 1 :a1 2
+                             :stop-index 99 :stops '((99 15 17 1 2))
+                             :b-touched-p t :a-touched-p t)))
+                    (setf (omnidiff-dual--session-link-blocks sess)
+                          (append (omnidiff-dual--session-link-blocks sess) (list mv))))
+                  (omnidiff-dual--update-link-map sess t)
+                  (let* ((svg-folded (car created-svgs))
+                         (hbs (omnidiff-dual--session-link-map-hitboxes sess))
+                         (mv-hb (cl-find 99 hbs :key (lambda (e) (nth 4 e)))))
+                    (should svg-folded)
+                    (should (string-search "stroke-dasharray=\"2 2\"" svg-folded))
+                    (should mv-hb)
+                    ;; Banner for r0=3 spans 48..64 -> center is 56.0 (not unsnapped 256.0).
+                    (should (= (nth 0 mv-hb) 56.0))
+                    (should (= (nth 1 mv-hb) 56.0)))
+                  ;; 3. Live-edit mutation in AFTER while `fold-unchanged' is active redraws safely
+                  ;;    and skips stale fold mapping when `lines-tick' no longer matches.
+                  (with-current-buffer abuf
+                    (omnidiff-dual-toggle-edit)
+                    ;; Grow buffer (safe-starts stays t, tick becomes stale).
+                    (goto-char (point-min))
+                    (insert "inserted_1 = 0\ninserted_2 = 0\n"))
+                  (omnidiff-dual--update-link-map sess t)
+                  (let ((svg-grow (car created-svgs)))
+                    (should svg-grow)
+                    (should-not (string-search "stroke-dasharray=\"2 2\"" svg-grow)))
+                  ;; Shrink buffer past cached `line-starts'.
+                  (with-current-buffer abuf
+                    (goto-char (point-min))
+                    (forward-line 4)
+                    (delete-region (point) (point-max)))
+                  (omnidiff-dual--update-link-map sess t)
+                  (should (car created-svgs))
+                  (omnidiff-dual-close sess nil))))
+          (omnidiff-test--set-frame-width (selected-frame) orig-width))))))
+
+(ert-deftest omnidiff-dual-test/link-map-partial-multiline-move-visible-anchor ()
+  "Partially visible multi-line moves stay on-screen and anchor to the visible midpoint."
+  (omnidiff-test--with-buffer-cleanup
+    (let* ((orig-width (frame-width (selected-frame)))
+           (omnidiff-dual-layout 'dual)
+           (omnidiff-dual-show-link-map t)
+           (omnidiff-dual-link-map-width 6)
+           (omnidiff-dual-fold-unchanged nil)
+           (lines (mapconcat (lambda (i) (format "row_%02d = %d\n" i i))
+                             (number-sequence 0 24) ""))
+           (jdiff (make-omnidiff-json-diff
+                   :before (make-omnidiff-json-side
+                            :path "pmv.py"
+                            :hunks (list (omnidiff-test--make-hunk
+                                          'move 0 0 15 9
+                                          (make-omnidiff-json-range
+                                           :start-row 14 :start-col 0 :end-row 16 :end-col 9))))
+                   :after (make-omnidiff-json-side
+                           :path "pmv.py"
+                           :hunks (list (omnidiff-test--make-hunk
+                                         'move 14 0 16 9
+                                         (make-omnidiff-json-range
+                                          :start-row 0 :start-col 0 :end-row 15 :end-col 9)))))))
+      (unwind-protect
+          (progn
+            (omnidiff-test--set-frame-width (selected-frame) 140)
+            (cl-letf (((symbol-function 'omnidiff-dual--link-map-capable-p) (lambda () t))
+                      ((symbol-function 'omnidiff-dual--link-map-bridge-metrics)
+                       (lambda (_w) (list 48 200 16)))
+                      ((symbol-function 'omnidiff-dual--measure-pane-geometry)
+                       (lambda (pane _bridge-top)
+                         (let* ((buf (omnidiff-dual--pane-buf pane))
+                                (starts (omnidiff-dual--pane-line-starts pane))
+                                (n (omnidiff-dual--logical-line-count buf starts)))
+                           (list :buf buf :win (omnidiff-dual--pane-win pane)
+                                 :starts starts :starts-len (length starts)
+                                 :safe-starts t :num-lines n
+                                 :pmax (with-current-buffer buf (point-max))
+                                 :y-off 0 :win-h 200 :ws 1
+                                 :we (with-current-buffer buf (point-max))
+                                 :top-row 13 :bot-row 24
+                                 :top-y 0 :bot-y-end 192 :line-h 16))))
+                      ((symbol-function 'omnidiff-dual--link-row-y)
+                       (lambda (_geom row edge)
+                         ;; Scrolled down so row 13 starts at y=0: rows 0..15 span y=-208..48.
+                         (+ (* (- row 13) 16) (if (eq edge 'bot) 16 0))))
+                      ((symbol-function 'omnidiff-dual--link-map-create-svg-image)
+                       (lambda (svg)
+                         (list 'image :type 'svg :data svg :scale 1 :ascent 0 :margin 0))))
+              (let* ((sess (omnidiff-dual-open :before-source lines
+                                               :after-source lines
+                                               :display-path "pmv.py"
+                                               :json-diff jdiff)))
+                (omnidiff-dual--update-link-map sess t)
+                (let* ((hbs (omnidiff-dual--session-link-map-hitboxes sess))
+                       (hb (car hbs)))
+                  (should hb)
+                  ;; BEFORE rows 0..15 span yL0=-208..yL1=48 -> full midpoint -80 is off-screen,
+                  ;; but visible clamped midpoint is 0.5*(0+48) = 24.0.
+                  (should (= (nth 0 hb) 24.0))
+                  (should (= (nth 1 hb) 24.0)))
+                (omnidiff-dual-close sess nil))))
+        (omnidiff-test--set-frame-width (selected-frame) orig-width)))))
+
+(ert-deftest omnidiff-dual-test/steep-svg-clicks-and-separated-portals ()
+  "Hit the rendered cubic itself, not a smoothstep of horizontal pixels."
+  (omnidiff-test--with-buffer-cleanup
+    (let* ((s (omnidiff-dual-open :before-source "n = 0\n" :after-source "n = 1\n"
+                                   :json-diff (omnidiff-file-json-diff
+                                               (omnidiff-test--make-file
+                                                :path "a.py" :before-hunks (list (omnidiff-test--make-hunk 'update 0 4 0 5))
+                                                :after-hunks (list (omnidiff-test--make-hunk 'update 0 4 0 5))))))
+           (ports (make-hash-table :test #'equal)) hit)
+      (should (equal (cl-loop repeat 3 collect (omnidiff-dual--portal-y ports t nil 320))
+                     '(312.0 297.0 282.0)))
+      (should (= 8 (omnidiff-dual--portal-y ports t t 320)))
+      (should (= 312 (omnidiff-dual--portal-y ports nil nil 320)))
+      (setf (omnidiff-dual--session-link-map-w s) 52
+            (omnidiff-dual--session-link-map-hitboxes s) '((10 10 260 260 1)))
+      (cl-letf (((symbol-function 'omnidiff-dual--goto-stop)
+                 (lambda (_ stop &optional _center) (setq hit (omnidiff-change-stop-index stop)))))
+        (dotimes (i 51)
+          (let* ((u (/ i 50.0)) (v (- 1.0 u))
+                 (x (+ (* 3 v v u 26) (* 3 v u u 26) (* u u u 52)))
+                 (y (+ (* v v v 10) (* 3 v v u 10) (* 3 v u u 260) (* u u u 260))))
+            (setq hit nil)
+            (omnidiff-dual--link-map-click
+             (omnidiff-dual-test--make-bridge-click-event (selected-window) (round x) (round y) 52 320))
+            (should (eql hit 1))))))))
+
+(ert-deftest omnidiff-dual-test/invalid-move-end-uses-start-anchor ()
+  "An inverted move target must not point at EOF or color a fake span."
+  (omnidiff-test--with-buffer-cleanup
+    (let* ((target (make-omnidiff-json-range :start-row 9 :end-row 8))
+           (jd (omnidiff-file-json-diff
+                (omnidiff-test--make-file :path "a.py" :before-hunks
+                                          (list (omnidiff-test--make-hunk 'move 0 0 1 3 target)))))
+           (s (omnidiff-dual-open :before-source "foo\nbar\n" :after-source (concat (make-string 9 ?\n) "foo\nbar\nlast\n")
+                                   :json-diff jd))
+           (block (car (omnidiff-dual--build-link-blocks s))))
+      (should (= 9 (omnidiff-dual--link-block-a0 block) (omnidiff-dual--link-block-a1 block)))
+      (should-not (omnidiff-dual--session-cross-ovs s))
+      (omnidiff-dual-jump-counterpart)
+      (should (= 10 (line-number-at-pos)))
+      (should (looking-at "foo")))))
+
+(ert-deftest omnidiff-dual-test/no-render-work-for-hidden-link-map ()
+  (omnidiff-test--with-buffer-cleanup
+    (let ((omnidiff-dual-show-link-map nil))
+      (cl-letf (((symbol-function 'omnidiff-dual--build-link-blocks)
+                 (lambda (_) (ert-fail "Invisible bridge rebuilt"))))
+        (omnidiff-dual-open :before-source "x\n" :after-source "y\n"
+                            :json-diff (omnidiff-file-json-diff
+                                        (omnidiff-test--make-file
+                                         :path "a.txt" :before-hunks (list (omnidiff-test--make-hunk 'update 0 0 0 1))
+                                         :after-hunks (list (omnidiff-test--make-hunk 'update 0 0 0 1)))))
+        (omnidiff-dual--rebuild-link-maps)))))
+
+(ert-deftest omnidiff-dual-test/saved-after-invalidates-old-json ()
+  "A save resets the dirty flag, not the content version used by Dual."
+  (omnidiff-test--with-temp-dir dir
+    (omnidiff-test--with-buffer-cleanup
+      (let* ((path (expand-file-name "cache.py" dir)) (before "n = 1\n") (snapshot "n = 2\n")
+             (old (list (omnidiff-test--make-hunk 'update 0 4 0 5)))
+             (cached (omnidiff-file-json-diff (omnidiff-test--make-file :path "cache.py" :before-hunks old :after-hunks old)))
+             (fresh (omnidiff-file-json-diff
+                     (omnidiff-test--make-file :path "cache.py" :before-hunks old
+                                               :after-hunks (list (omnidiff-test--make-hunk 'insert 0 0 0 6)
+                                                                  (omnidiff-test--make-hunk 'update 1 4 1 5)))))
+             (calls 0))
+        (with-temp-file path (insert snapshot))
+        (let ((ab (find-file-noselect path)))
+          (with-current-buffer ab (goto-char (point-min)) (insert "keep()\n") (save-buffer))
+          (cl-letf (((symbol-function 'omnidiff-engine-run-pair)
+                     (lambda (_bf af &rest _)
+                       (cl-incf calls)
+                       (should (equal (omnidiff-engine-read-file-decoded af) "keep()\nn = 2\n")) fresh)))
+            (let ((s (omnidiff-dual-open :before-source before :after-path path :after-source snapshot
+                                          :json-diff cached :editable-after t)))
+              (should (= calls 1))
+              (should (eq fresh (omnidiff-dual--session-json-diff s)))
+              (should (eq ab (omnidiff-dual-session-after-buf s)))
+              (should (equal (with-current-buffer ab (buffer-string)) "keep()\nn = 2\n")))))))))
+
+(provide 'omnidiff-dual-test)
 (provide 'omnidiff-dual-test)
 ;;; omnidiff-dual-test.el ends here

@@ -294,6 +294,12 @@ RESTORE-WINDOWS defaults to nil so headless tests keep window state stable."
                  (memq sess omnidiff-dual--sessions))
         (omnidiff-dual-close sess restore-windows)))))
 
+(defun omnidiff-test--set-frame-width (frame width)
+  "Resize FRAME to WIDTH only on displays which support resizing.
+Batch TTY frames can ignore resize requests, or signal on newer Emacs.
+Exercise the real available width instead of mocking window geometry."
+  (when (display-graphic-p frame) (set-frame-width frame width)))
+
 (defmacro omnidiff-test--with-buffer-cleanup (&rest body)
   "Run BODY, then close newly opened dual sessions and kill created buffers."
   (declare (indent 0) (debug (body)))

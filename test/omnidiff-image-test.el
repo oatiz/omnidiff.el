@@ -22,6 +22,7 @@
 (require 'cl-lib)
 (require 'subr-x)
 (require 'omnidiff-test-helper)
+(require 'omnidiff-image)
 
 ;;; Local fixture helpers
 
@@ -82,6 +83,11 @@
          :before-hunks (list (omnidiff-test--make-hunk 'update 0 6 0 9))
          :after-hunks (list (omnidiff-test--make-hunk 'update 0 6 0 10))))))))
 
+(defun omnidiff-image-test--card-text ()
+  "Return just the rendered image card at point."
+  (let ((ov (omnidiff-image-card-ov-at)))
+    (buffer-substring-no-properties (overlay-start ov) (overlay-end ov))))
+
 (defun omnidiff-image-test--wait-workers (&optional timeout-sec)
   "Wait until `omnidiff-image--workers' in current buffer drains to nil."
   (should (omnidiff-test--wait-until
@@ -100,8 +106,7 @@
         (with-current-buffer buf
           (omnidiff-mode)
           (setq omnidiff--repo-dir repo
-                omnidiff--diff diff
-                omnidiff--layout 'unified)
+                omnidiff--diff diff)
           (omnidiff-render-buffer diff)
           (let ((tty (buffer-substring-no-properties (point-min) (point-max))))
             (should (string-search "PNG 2×2" tty))
@@ -143,6 +148,27 @@
                 (should (= (buffer-size opened) (length omnidiff-test--png-blue-2x2)))
                 (kill-buffer opened)))))))))
 
+(ert-deftest omnidiff-image-test/comparison-keys-and-menu ()
+  "Image maps and the menu expose only three numbered comparisons."
+  (should (eq omnidiff-image-default-mode 'swipe))
+  (dolist (binding '(("1" . omnidiff-image-mode-side-by-side)
+                     ("2" . omnidiff-image-mode-swipe)
+                     ("3" . omnidiff-image-mode-diff)
+                     ("i" . omnidiff-image-cycle-mode)
+                     ("b" . omnidiff-image-toggle-side)))
+    (pcase-let ((`(,key . ,command) binding))
+      (dolist (map (list omnidiff-image-header-map omnidiff-image-card-map))
+        (should (eq (lookup-key map (kbd key)) command)))
+      (should (equal (transient-get-suffix 'omnidiff-image-menu key)
+                     (transient-get-suffix 'omnidiff-image-menu command)))))
+  (dolist (key '("4" "5" "6" "v" "T"))
+    (should-not (lookup-key omnidiff-image-card-map (kbd key)))
+    (should-not (ignore-errors (transient-get-suffix 'omnidiff-image-menu key))))
+  (dolist (command '(omnidiff-image-mode-onion omnidiff-image-mode-blink))
+    (should (commandp command))
+    (should-not (where-is-internal command omnidiff-image-card-map))
+    (should-not (ignore-errors (transient-get-suffix 'omnidiff-image-menu command)))))
+
 (ert-deftest omnidiff-image-test/gui-modes-swipe-fold-loupe-zoom-backdrop-blink-onion ()
   "GUI modes support swipe, fold, loupe, zoom, backdrop, blink, and onion."
   (skip-unless (and (executable-find "git")
@@ -155,15 +181,14 @@
         (with-current-buffer buf
           (omnidiff-mode)
           (setq omnidiff--repo-dir repo
-                omnidiff--diff diff
-                omnidiff--layout 'unified)
+                omnidiff--diff diff)
           (omnidiff-test--with-gui-image
             (omnidiff-render-buffer diff)
-            ;; Unified defaults to swipe (native slice specs), degrades resized to 2-up,
-            ;; and inserts SVG preview above XML.
+            ;; Default to swipe (native slices) and insert SVG preview above XML.
             (let ((txt (buffer-substring-no-properties (point-min) (point-max)))
                   (displays (omnidiff-test--collect-display-props)))
-              (should (string-search "3:swipe 50%" txt))
+              (should (string-search "2:swipe 50%" txt))
+              (should-not (string-match-p "onion\\|blink" txt))
               (should (string-search "SVG preview" txt))
               (should (string-search "fill=\"blue\"" txt))
               (should (cl-some (lambda (d)
@@ -183,14 +208,14 @@
               (should (eq (overlay-get fov 'invisible) 'omnidiff-fold))
               (omnidiff-image-adjust-increase)
               (should-not (overlay-get fov 'invisible))
-              (should (string-search "3:swipe 55%"
+              (should (string-search "2:swipe 55%"
                                      (buffer-substring-no-properties (point-min) (point-max)))))
             ;; Fine step, reset swipe to 50%, regions loupe + multi-file header tracking.
             (omnidiff-image-adjust-fine-increase)
-            (should (string-search "3:swipe 56%"
+            (should (string-search "2:swipe 56%"
                                    (buffer-substring-no-properties (point-min) (point-max))))
             (omnidiff-image-adjust-reset)
-            (should (string-search "3:swipe 50%"
+            (should (string-search "2:swipe 50%"
                                    (buffer-substring-no-properties (point-min) (point-max))))
             (omnidiff-image-toggle-regions)
             (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
@@ -217,34 +242,43 @@
                             'checker)))
               ;; Blink peek from swipe -> `DEL' returns cleanly to swipe.
               (omnidiff-image-toggle-side)
-              (should (string-search "6:blink (old)"
-                                     (buffer-substring-no-properties (point-min) (point-max))))
+              (should (eq (omnidiff-image--state-blink-side (omnidiff-image--state-for mod-file)) 'before))
+              (should (string-match-p " BEFORE .*DEL back" (omnidiff-image-test--card-text)))
+              (omnidiff-image-toggle-side)
+              (should (eq (omnidiff-image--state-blink-side (omnidiff-image--state-for mod-file)) 'after))
+              (should (string-match-p " AFTER .*DEL back" (omnidiff-image-test--card-text)))
               (omnidiff-image-return-from-peek)
-              (should (string-search "3:swipe 50%"
-                                     (buffer-substring-no-properties (point-min) (point-max))))
+              (should (string-search "2:swipe 50%" (omnidiff-image-test--card-text)))
               ;; Onion steps cleanly by 0.1 and returns to 50%.
               (omnidiff-image-mode-onion)
               (omnidiff-image-adjust-increase)
-              (should (string-search "5:onion 60%"
-                                     (buffer-substring-no-properties (point-min) (point-max))))
+              (should (string-search "onion 60%" (omnidiff-image-test--card-text)))
               (omnidiff-image-adjust-decrease)
-              (should (string-search "5:onion 50%"
-                                     (buffer-substring-no-properties (point-min) (point-max))))
+              (should (string-search "onion 50%" (omnidiff-image-test--card-text)))
+              ;; Cycle out of advanced modes into the ordinary comparison loop.
+              (let ((omnidiff-image-diff-style 'delta)
+                    (st (omnidiff-image--state-for mod-file)))
+                (should (equal (plist-get (omnidiff-image--card-capabilities (omnidiff-image-card-ov-at)) :modes)
+                               '(side-by-side swipe diff)))
+                (dolist (mode '(side-by-side swipe diff side-by-side))
+                  (omnidiff-image-cycle-mode)
+                  (should (eq (omnidiff-image--state-mode st) mode)))
+                (omnidiff-image-mode-blink)
+                (should (eq (omnidiff-image--state-mode st) 'blink))
+                (should-not (omnidiff-image--state-prev-mode st))
+                (omnidiff-image-cycle-mode)
+                (should (eq (omnidiff-image--state-mode st) 'side-by-side)))
               ;; Resized image refuses swipe & `='; single-sided image refuses `b'.
               (omnidiff-next-file)
+              (should (equal (plist-get (omnidiff-image--card-capabilities (omnidiff-image-card-ov-at)) :modes)
+                             '(side-by-side)))
+              (should (string-match-p " BEFORE .*│.* AFTER " (omnidiff-image-test--card-text)))
               (should-error (omnidiff-image-mode-swipe) :type 'user-error)
+              (should-error (omnidiff-image-mode-onion) :type 'user-error)
+              (should-error (omnidiff-image-mode-diff) :type 'user-error)
               (should-error (omnidiff-image-adjust-reset) :type 'user-error)
               (omnidiff-next-file) ; gone.png (deleted)
-              (should-error (omnidiff-image-toggle-side) :type 'user-error)
-              ;; Plain `v' preserves pinned per-card mode; `C-u v' resets overrides.
-              (goto-char (point-min))
-              (omnidiff-cycle-layout) ; -> side-by-side
-              (should (eq omnidiff--layout 'side-by-side))
-              (should (eq (omnidiff-image--state-mode (omnidiff-image--state-for mod-file))
-                          'onion))
-              (omnidiff-cycle-layout t) ; C-u v -> stacked + reset pinned overrides
-              (should (eq omnidiff--layout 'stacked))
-              (should-not (omnidiff-image--state-mode (omnidiff-image--state-for mod-file))))))))))
+              (should-error (omnidiff-image-toggle-side) :type 'user-error))))))))
 
 (ert-deftest omnidiff-image-test/gui-diff-styles-cycling ()
   "Diff mode cycles cleanly across spotlight, mask, and SVG delta styles."
@@ -260,43 +294,38 @@
         (with-current-buffer buf
           (omnidiff-mode)
           (setq omnidiff--repo-dir repo
-                omnidiff--diff diff
-                omnidiff--layout 'unified)
+                omnidiff--diff diff)
           (omnidiff-test--with-gui-image
-            (let ((omnidiff-image-diff-style 'spotlight-sbs))
+            (let ((omnidiff-image-default-mode 'diff)
+                  (omnidiff-image-diff-style 'spotlight-sbs)
+                  (omnidiff-test--gui-viewport-px '(280 . 400)))
               (omnidiff-render-buffer diff)
               (goto-char (point-min))
               (omnidiff-next-hunk)
-              (omnidiff-image-mode-diff)
-              (should (string-search "4:diff"
-                                     (buffer-substring-no-properties (point-min) (point-max))))
+              ;; The asynchronous result must also refresh an implicit default mode.
+              (should (string-search "3:diff" (omnidiff-image-test--card-text)))
               (omnidiff-image-test--wait-workers)
-              (let ((sbs-txt (buffer-substring-no-properties (point-min) (point-max))))
+              (let ((sbs-txt (omnidiff-image-test--card-text)))
                 (should (string-search "spotlight 2-up" sbs-txt))
-                (should (string-search "BEFORE" sbs-txt))
-                (should (string-search "AFTER" sbs-txt)))
+                (should (string-match-p " BEFORE .*│.* AFTER " sbs-txt)))
               ;; Cycle -> single spotlight.
               (omnidiff-image-cycle-diff-style)
               (omnidiff-image-test--wait-workers)
-              (should (string-search "spotlight (s)"
-                                     (buffer-substring-no-properties (point-min) (point-max))))
+              (should (string-search "spotlight (s)" (omnidiff-image-test--card-text)))
               ;; Cycle -> classic magick compare mask.
               (omnidiff-image-cycle-diff-style)
               (omnidiff-image-test--wait-workers)
-              (should (string-search "mask (magick)"
-                                     (buffer-substring-no-properties (point-min) (point-max))))
+              (should (string-search "mask (magick)" (omnidiff-image-test--card-text)))
               ;; Cycle -> built-in SVG delta.
               (omnidiff-image-cycle-diff-style)
-              (should (string-search "delta ×4.0 (RGB+α)"
-                                     (buffer-substring-no-properties (point-min) (point-max))))
+              (should (string-search "delta ×4.0 (RGB+α)" (omnidiff-image-test--card-text)))
               ;; Cycle wraps back to spotlight 2-up.
               (omnidiff-image-cycle-diff-style)
               (omnidiff-image-test--wait-workers)
-              (should (string-search "spotlight 2-up"
-                                     (buffer-substring-no-properties (point-min) (point-max)))))))))))
+              (should (string-search "spotlight 2-up" (omnidiff-image-test--card-text))))))))))
 
 (ert-deftest omnidiff-image-test/gui-narrow-auto-load-max-bytes-and-cleanup ()
-  "Verify narrow fallback, deferral limits, `C-u L', and cleanup."
+  "Verify narrow two-up cards, deferral limits, `C-u L', and cleanup."
   (skip-unless (and (executable-find "git")
                     (image-type-available-p 'png)
                     (image-type-available-p 'svg)))
@@ -308,19 +337,19 @@
           (omnidiff-mode)
           (setq omnidiff--repo-dir repo
                 omnidiff--diff diff)
-          ;; 1. Narrow viewport degrades 2-up toolbar honestly to `2:stack · narrow window'.
-          (let ((omnidiff-test--gui-viewport-px '(280 . 400)))
+          ;; 1. Narrow viewports still show both images on the same row.
+          (let ((omnidiff-test--gui-viewport-px '(280 . 400))
+                (omnidiff-image-default-mode 'side-by-side))
             (omnidiff-test--with-gui-image
-              (setq omnidiff--layout 'side-by-side)
               (omnidiff-render-buffer diff)
-              (let ((narrow (buffer-substring-no-properties (point-min) (point-max))))
-                (should (string-search "2:stack" narrow))
-                (should (string-search "narrow window" narrow)))))
+              (goto-char (point-min))
+              (let ((narrow (omnidiff-image-test--card-text)))
+                (should (string-search "1:2-up" narrow))
+                (should (string-match-p " BEFORE .*│.* AFTER " narrow)))))
           ;; 2. Auto-load limit defers extra cards; `C-u L' loads all deferred cards.
           (omnidiff-test--with-gui-image
             (omnidiff-image-cleanup)
             (let ((omnidiff-image-auto-load-limit 1))
-              (setq omnidiff--layout 'unified)
               (omnidiff-render-buffer diff)
               (should (string-search "Preview deferred (> 1 auto-loaded images)"
                                      (buffer-substring-no-properties (point-min) (point-max))))
@@ -393,8 +422,7 @@
           (with-current-buffer buf
             (omnidiff-mode)
             (setq omnidiff--repo-dir dir
-                  omnidiff--diff ident-diff
-                  omnidiff--layout 'unified)
+                  omnidiff--diff ident-diff)
             (omnidiff-test--with-gui-image
               (omnidiff-render-buffer ident-diff)
               (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
@@ -402,7 +430,7 @@
                 (should (string-search "i:compare" txt)))
               (goto-char (point-min))
               (omnidiff-image-cycle-mode)
-              (should (string-search "3:swipe"
+              (should (string-search "2:swipe"
                                      (buffer-substring-no-properties (point-min) (point-max)))))))))))
 
 ;;; Migrated tests: Git image parity, ergonomics, omnidiff-files PNG, binary blob, keymaps
@@ -417,7 +445,7 @@
                   (let ((omnidiff-max-parallel max-par)
                         (buf (generate-new-buffer (format " *omnidiff-img-par-%d*" max-par))))
                     (omnidiff-run buf '("git" "--no-pager" "show" "--ext-diff" "HEAD")
-                                  "show HEAD" repo 'default 'unified)
+                                  "show HEAD" repo 'default)
                     (omnidiff-test--wait-request buf)
                     (with-current-buffer buf
                       (list (buffer-substring-no-properties (point-min) (point-max))
@@ -462,7 +490,14 @@
             (should (eq (nth 5 del) 'one-sided))
             (should (nth 3 vec))
             (should (nth 4 vec))
-            (should-not (nth 5 vec))))))))
+            ;; Some CLI versions return SVG pixel data alongside XML edits.
+            ;; Compare the Git result against a direct diff of the same bytes.
+            (omnidiff-test--with-temp-dir dir
+              (let* ((old (omnidiff-git-show-to-file "HEAD^" "vec.svg" repo dir "before"))
+                     (new (omnidiff-git-show-to-file "HEAD" "vec.svg" repo dir "after"))
+                     (jd (omnidiff-engine-run-pair old new 'default))
+                     (picture (omnidiff-json-diff-picture jd)))
+                (should (equal (nth 5 vec) (and picture (omnidiff-picture-comparison picture))))))))))))
 
 (ert-deftest omnidiff-image-test/swipe-endpoints-partial-decode-and-region-stepping ()
   "Verify partial-decode notice, zero-Vernier swipe math, and region step."
@@ -507,8 +542,7 @@
           (with-current-buffer buf
             (omnidiff-mode)
             (setq omnidiff--repo-dir repo
-                  omnidiff--diff diff
-                  omnidiff--layout 'unified)
+                  omnidiff--diff diff)
             (omnidiff-test--with-gui-image
               (omnidiff-render-buffer diff)
               ;; 1. Partial-decode modified file explicitly warns about missing BEFORE side.
@@ -529,13 +563,13 @@
               (let ((st (omnidiff-image--state-for (car (omnidiff-diff-files diff)))))
                 (setf (omnidiff-image--state-swipe st) 0.0)
                 (omnidiff-image--rerender-card (omnidiff-image-card-ov-at) t)
-                (should (string-search "3:swipe 0%"
+                (should (string-search "2:swipe 0%"
                                        (buffer-substring-no-properties (point-min) (point-max))))
                 (should-not (cl-some (lambda (d) (and (consp d) (consp (car d)) (eq (caar d) 'slice)))
                                      (omnidiff-test--collect-display-props)))
                 (setf (omnidiff-image--state-swipe st) 1.0)
                 (omnidiff-image--rerender-card (omnidiff-image-card-ov-at) t)
-                (should (string-search "3:swipe 100%"
+                (should (string-search "2:swipe 100%"
                                        (buffer-substring-no-properties (point-min) (point-max))))
                 (should-not (cl-some (lambda (d) (and (consp d) (consp (car d)) (eq (caar d) 'slice)))
                                      (omnidiff-test--collect-display-props))))
@@ -572,8 +606,7 @@
           (with-current-buffer buf
             (omnidiff-mode)
             (setq omnidiff--repo-dir dir
-                  omnidiff--diff diff
-                  omnidiff--layout 'unified)
+                  omnidiff--diff diff)
             (omnidiff-test--with-gui-image
               (let ((omnidiff-image-diff-style 'delta))
                 (omnidiff-render-buffer diff)
@@ -605,7 +638,7 @@
       (let ((buf (generate-new-buffer " *omnidiff-img-refresh*")))
         (omnidiff-test--with-gui-image
           (omnidiff-run buf '("git" "--no-pager" "show" "--ext-diff" "HEAD")
-                        "show HEAD" repo 'default 'unified)
+                        "show HEAD" repo 'default)
           (omnidiff-test--wait-request buf)
           (with-current-buffer buf
             (goto-char (point-min))
@@ -645,7 +678,7 @@
                 (should (equal (omnidiff-image--fetch-side-bytes f pic 'after dir t)
                                omnidiff-test--png-blue-2x2))
                 (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
-                  (should (string-search "3:swipe" txt))
+                  (should (string-search "2:swipe" txt))
                   (should-not (string-search "BEFORE unavailable" txt)))))))))))
 
 (ert-deftest omnidiff-image-test/read-git-blob-preserves-binary-under-dos-coding ()
@@ -694,8 +727,8 @@
                (diff (omnidiff-test--make-diff file)))
           (with-current-buffer buf
             (omnidiff-mode)
-            (setq omnidiff--diff diff
-                  omnidiff--layout 'side-by-side)
+            (setq omnidiff--diff diff)
+            (setq-local omnidiff-image-default-mode 'side-by-side)
             (let ((omnidiff-test--gui-viewport-px '(1000 . 600)))
               (omnidiff-test--with-gui-image
                 (omnidiff-render-buffer diff)
@@ -706,8 +739,8 @@
                 ;; On 2-up mode, adjust-increase does not hijack into swipe.
                 (omnidiff-image-adjust-increase)
                 (let ((st (omnidiff-image--state-for file)))
-                  (should-not (eq (omnidiff-image--state-mode st) 'swipe))
-                  (should-not (omnidiff-image--state-mode-pinned st)))
+                  (should-not (omnidiff-image--state-mode st))
+                  (should-not (omnidiff-image--state-swipe st)))
                 ;; DEL outside blink peek delegates to `scroll-down-command'.
                 (let ((scrolled nil))
                   (cl-letf (((symbol-function 'scroll-down-command)
@@ -982,8 +1015,7 @@
           (with-current-buffer buf
             (omnidiff-mode)
             (setq omnidiff--repo-dir dir
-                  omnidiff--diff diff
-                  omnidiff--layout 'unified)
+                  omnidiff--diff diff)
             (omnidiff-test--with-gui-image
               (omnidiff-render-buffer diff)
               (goto-char (point-min))
@@ -1169,8 +1201,7 @@ cat %s\n"
           (with-current-buffer buf
             (omnidiff-mode)
             (setq omnidiff--repo-dir dir
-                  omnidiff--diff diff
-                  omnidiff--layout 'unified)
+                  omnidiff--diff diff)
             (omnidiff-render-buffer diff)
             (goto-char (point-min))
             (omnidiff-next-hunk)
@@ -1207,8 +1238,7 @@ cat %s\n"
           (with-current-buffer buf
             (omnidiff-mode)
             (setq omnidiff--repo-dir dir
-                  omnidiff--diff diff
-                  omnidiff--layout 'unified)
+                  omnidiff--diff diff)
             (omnidiff-test--with-gui-image
               ;; 1. GUI single-sided `<right>'/`<left>' falls through; `h'/`l' errors.
               (omnidiff-render-buffer diff)
@@ -1249,7 +1279,7 @@ cat %s\n"
                 (let ((err (should-error (omnidiff-image-zoom-in) :type 'user-error)))
                   (should (string-search "press L" (error-message-string err))))))))))))
 
-(ert-deftest omnidiff-image-test/resized-scaled-unified-region-boxes ()
+(ert-deftest omnidiff-image-test/resized-scaled-region-boxes ()
   "`resized-scaled' maps regions, loupe, and swipe in `(min bw aw)' x `(min bh ah)'."
   (skip-unless (and (image-type-available-p 'png)
                     (image-type-available-p 'svg)))
@@ -1275,8 +1305,8 @@ cat %s\n"
           (with-current-buffer buf
             (omnidiff-mode)
             (setq omnidiff--repo-dir dir
-                  omnidiff--diff diff
-                  omnidiff--layout 'side-by-side)
+                  omnidiff--diff diff)
+            (setq-local omnidiff-image-default-mode 'side-by-side)
             (omnidiff-test--with-gui-image
               (omnidiff-render-buffer diff)
               (goto-char (point-min))
@@ -1308,7 +1338,7 @@ cat %s\n"
                 ;; Swipe mode: display canvas stays 200x100, auto-aim aims at 55% (55/100),
                 ;; and region boxes sit at x≈100, y≈49 on the 200x100 canvas.
                 (omnidiff-image-mode-swipe)
-                (should (string-search "3:swipe 55%" (buffer-string)))
+                (should (string-search "2:swipe 55%" (buffer-string)))
                 (let ((sb-svg (plist-get (cdr (cdr (gethash (cons card-key 'view-before) omnidiff-image--slot-descs))) :data)))
                   (should (string-search "width=\"200\" height=\"100\"" sb-svg))
                   (should (string-match rect-re sb-svg))
@@ -1367,8 +1397,8 @@ cat %s\n"
           (with-current-buffer buf
             (omnidiff-mode)
             (setq omnidiff--repo-dir dir
-                  omnidiff--diff diff
-                  omnidiff--layout 'side-by-side)
+                  omnidiff--diff diff)
+            (setq-local omnidiff-image-default-mode 'side-by-side)
             (omnidiff-test--with-gui-image
               (omnidiff-render-buffer diff)
               (goto-char (point-min))
@@ -1385,7 +1415,7 @@ cat %s\n"
                 (should (<= 44.0 (string-to-number (match-string 2 a-svg)) 54.0))
                 (should (string-search "width=\"100\" height=\"50\"" lb-svg)))
               (omnidiff-image-mode-swipe)
-              (should (string-search "3:swipe 55%" (buffer-string))))))))))
+              (should (string-search "2:swipe 55%" (buffer-string))))))))))
 
 (ert-deftest omnidiff-image-test/zoomed-side-by-side-header-alignment ()
   "Zoomed `1:2-up' aligns the `AFTER' header with zoomed `BEFORE' width."
@@ -1407,8 +1437,8 @@ cat %s\n"
           (with-current-buffer buf
             (omnidiff-mode)
             (setq omnidiff--repo-dir dir
-                  omnidiff--diff diff
-                  omnidiff--layout 'side-by-side)
+                  omnidiff--diff diff)
+            (setq-local omnidiff-image-default-mode 'side-by-side)
             (let ((omnidiff-test--gui-viewport-px '(1000 . 600)))
               (omnidiff-test--with-gui-image
                 (omnidiff-render-buffer diff)
@@ -1455,8 +1485,7 @@ cat %s\n"
           (with-current-buffer buf
             (omnidiff-mode)
             (setq omnidiff--repo-dir repo
-                  omnidiff--diff diff
-                  omnidiff--layout 'unified)
+                  omnidiff--diff diff)
             (omnidiff-test--with-gui-image
               (omnidiff-render-buffer diff)
               ;; Locate file-ov, inner SVG preview hunk-ov, and card-ov.
@@ -1507,8 +1536,7 @@ cat %s\n"
           (with-current-buffer buf
             (omnidiff-mode)
             (setq omnidiff--repo-dir dir
-                  omnidiff--diff diff
-                  omnidiff--layout 'unified)
+                  omnidiff--diff diff)
             (omnidiff-test--with-gui-image
               (let ((omnidiff-image-backdrop 'light))
                 (omnidiff-render-buffer diff)
@@ -1566,8 +1594,7 @@ cat %s\n"
             (with-current-buffer buf
               (omnidiff-mode)
               (setq omnidiff--repo-dir repo
-                    omnidiff--diff diff
-                    omnidiff--layout 'unified)
+                    omnidiff--diff diff)
               (omnidiff-test--with-gui-image
                 (omnidiff-render-buffer diff)
                 ;; Mutate card 1 -> card 2 stays completely isolated.
@@ -1629,7 +1656,7 @@ cat %s\n"
          (w2 nil))
     (unwind-protect
         (progn
-          (set-frame-width frame 120)
+          (omnidiff-test--set-frame-width frame 120)
           (setq w2 (split-window-right))
           (let* ((w1-in (window-inside-pixel-edges w1))
                  (w2-in (window-inside-pixel-edges w2))
@@ -1654,7 +1681,41 @@ cat %s\n"
             (should (= (omnidiff-image--posn-frame-x p-fr w1) 77))
             (should-not (omnidiff-image--posn-frame-x nil w1))))
       (when (window-live-p w2) (delete-window w2))
-      (set-frame-width frame orig-w))))
+      (omnidiff-test--set-frame-width frame orig-w))))
+
+(ert-deftest omnidiff-image-test/resize-reflows-visible-card ()
+  "Debounce viewport changes and reflow the card without changing its mode."
+  (skip-unless (image-type-available-p 'png))
+  (omnidiff-test--with-temp-dir dir
+    (save-window-excursion
+      (with-temp-buffer
+        (omnidiff-mode)
+        (set-window-buffer (selected-window) (current-buffer))
+        (let* ((before (expand-file-name "before.png" dir))
+               (after (expand-file-name "after.png" dir))
+               (file (omnidiff-image-make-file-from-paths before after))
+               (omnidiff-test--gui-viewport-px '(1000 . 600))
+               callback)
+          (omnidiff-test--write-bin before omnidiff-test--png-red-2x2)
+          (omnidiff-test--write-bin after omnidiff-test--png-blue-2x2)
+          (omnidiff-test--with-gui-image
+            (omnidiff-image-begin-render)
+            (let* ((inhibit-read-only t)
+                   (ov (omnidiff-image-insert-body file (omnidiff-image-file-picture file))))
+              (goto-char (overlay-start ov))
+              (omnidiff-image-mode-side-by-side)
+              (cl-letf (((symbol-function 'run-with-idle-timer)
+                         (lambda (_delay _repeat fn &rest args)
+                           (setq callback (lambda () (apply fn args))))))
+                (omnidiff-image-on-window-resize (selected-window))
+                (should-not callback)
+                (setq omnidiff-test--gui-viewport-px '(280 . 600))
+                (omnidiff-image-on-window-resize (selected-window))
+                (should (= (overlay-get ov 'omnidiff-image-rendered-width) 1000))
+                (funcall callback))
+              (should-not omnidiff-image--resize-timer)
+              (should (= (overlay-get ov 'omnidiff-image-rendered-width) 280))
+              (should (string-match-p " BEFORE .*│.* AFTER " (omnidiff-image-test--card-text))))))))))
 
 (ert-deftest omnidiff-image-test/background-buffer-theme-change-reflow ()
   "`omnidiff-image-on-theme-change' reflows off-screen non-deferred cards."
@@ -1679,8 +1740,7 @@ cat %s\n"
           (with-current-buffer bg-buf
             (omnidiff-mode)
             (setq omnidiff--repo-dir dir
-                  omnidiff--diff diff
-                  omnidiff--layout 'unified)
+                  omnidiff--diff diff)
             (omnidiff-test--with-gui-image
               (let ((omnidiff-image-auto-load-limit 1))
                 (omnidiff-render-buffer diff))
@@ -1767,8 +1827,8 @@ cat %s\n"
           (with-current-buffer buf
             (omnidiff-mode)
             (setq omnidiff--repo-dir dir
-                  omnidiff--diff diff
-                  omnidiff--layout 'side-by-side)
+                  omnidiff--diff diff)
+            (setq-local omnidiff-image-default-mode 'side-by-side)
             (let ((omnidiff-image-backdrop 'checker))
               (omnidiff-test--with-gui-image
                 (omnidiff-render-buffer diff)
@@ -1828,8 +1888,7 @@ cat %s\n"
           (with-current-buffer buf
             (omnidiff-mode)
             (setq omnidiff--repo-dir dir
-                  omnidiff--diff diff
-                  omnidiff--layout 'unified)
+                  omnidiff--diff diff)
             ;; In a 400x200 viewport, a 200x200 SVG fits naturally at 1.0 (100%).
             (let ((omnidiff-test--gui-viewport-px '(400 . 200)))
               (omnidiff-test--with-gui-image

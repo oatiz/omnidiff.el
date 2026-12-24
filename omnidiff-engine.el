@@ -168,11 +168,16 @@
 
 (defcustom omnidiff-default-preset 'minimal
   "Default verbosity preset for `omnidiff' comparisons."
-  :type '(choice (const minimal) (const full) (const default))
+  :type '(choice (const minimal) (const extended) (const full) (const default))
   :group 'omnidiff)
 
 (defcustom omnidiff-whole-updates nil
   "When non-nil, pass `--whole-updates' to `omnidiff --mode json'."
+  :type 'boolean
+  :group 'omnidiff)
+
+(defcustom omnidiff-whole-words nil
+  "When non-nil, pass `--whole-words' to `omnidiff --mode json'."
   :type 'boolean
   :group 'omnidiff)
 
@@ -974,12 +979,7 @@ When FULL-INTERIOR-P is non-nil, keep trailing whitespace on interior rows."
                         for mapped = (if (= ss 0)
                                          d0
                                        (min d1 (+ d0 (round (* (float (- r s0)) ds) ss))))
-                        do (funcall fn r mapped))))))
-       (rec-moves (hs sl dl s2d d2s)
-         (each-move hs sl dl
-                    (lambda (r m)
-                      (unless (aref s2d r) (aset s2d r m))
-                      (unless (aref d2s m) (aset d2s m r))))))
+                        do (funcall fn r mapped)))))))
     (let* ((bv (omnidiff-engine--normalize-lines before-lines))
            (av (omnidiff-engine--normalize-lines after-lines))
            (nb (length bv)) (na (length av))
@@ -1047,8 +1047,6 @@ When FULL-INTERIOR-P is non-nil, keep trailing whitespace on interior rows."
       (dolist (p anc)
         (aset b2a (car p) (cdr p))
         (aset a2b (cdr p) (car p)))
-      (rec-moves bhs nb na b2a a2b)
-      (rec-moves ahs na nb a2b b2a)
       (make-omnidiff-line-alignment
        :before-to-after b2a :after-to-before a2b
        :anchors anc :anchor-vec (vconcat anc)))))
@@ -1997,15 +1995,18 @@ When FULL-INTERIOR-P is non-nil, keep trailing whitespace on interior rows."
 
 (cl-defun omnidiff-engine-build-args (&optional (preset 'default)
                                                 (whole-updates omnidiff-whole-updates)
-                                                (paint-reindent-moves omnidiff-paint-reindent-moves))
+                                                (paint-reindent-moves omnidiff-paint-reindent-moves)
+                                                (whole-words omnidiff-whole-words))
   "Build CLI flag list for `omnidiff --mode json'."
   (nconc (list "--mode" "json")
          (pcase (or preset 'default)
            ('default nil)
            ('minimal (list "--minimal"))
+           ('extended (list "--extended"))
            ('full (list "--full"))
            (other (error "Unknown omnidiff preset: %S" other)))
          (when whole-updates (list "--whole-updates"))
+         (when whole-words (list "--whole-words"))
          (when paint-reindent-moves (list "--paint-reindent-moves"))))
 
 (defconst omnidiff-engine-raw-byte-regexp (string ?\[ #x3fff80 ?- #x3fffff ?\])
@@ -2197,7 +2198,7 @@ When FULL-INTERIOR-P is non-nil, keep trailing whitespace on interior rows."
 
 (add-hook 'kill-emacs-hook #'omnidiff-engine-clear-cache)
 
-(defun omnidiff-engine--cli-cmd (before after preset executable whole reindent)
+(defun omnidiff-engine--cli-cmd (before after preset executable whole reindent &optional words)
   "Return `(BIN . ARGS)' for running `omnidiff --mode json' on BEFORE and AFTER."
   (let* ((raw (or executable omnidiff-executable "omnidiff"))
          (bin (if (file-name-directory raw)
@@ -2214,18 +2215,19 @@ When FULL-INTERIOR-P is non-nil, keep trailing whitespace on interior rows."
                       found))))))
     (unless bin
       (error "Cannot find omnidiff executable: %s" raw))
-    (cons bin (nconc (omnidiff-engine-build-args preset whole reindent)
+    (cons bin (nconc (omnidiff-engine-build-args preset whole reindent words)
                      (list "--" before after)))))
 
 (cl-defun omnidiff-engine-run-pair (before-path after-path
                                     &optional (preset 'default) executable
                                     (whole-updates omnidiff-whole-updates)
-                                    (paint-reindent-moves omnidiff-paint-reindent-moves))
+                                    (paint-reindent-moves omnidiff-paint-reindent-moves)
+                                    (whole-words omnidiff-whole-words))
   "Synchronously run `omnidiff --mode json' on BEFORE-PATH and AFTER-PATH."
   (pcase-let ((`(,bin . ,args)
                (omnidiff-engine--cli-cmd
                 before-path after-path preset executable
-                whole-updates paint-reindent-moves))
+                whole-updates paint-reindent-moves whole-words))
               (ef (omnidiff-engine--get-sync-err-file)))
     (with-temp-buffer
       (let* ((coding-system-for-read 'utf-8-unix)
@@ -2248,12 +2250,13 @@ When FULL-INTERIOR-P is non-nil, keep trailing whitespace on interior rows."
 (cl-defun omnidiff-engine-run-pair-async (before-path after-path callback
                                           &key (preset 'default) executable
                                           (whole-updates omnidiff-whole-updates)
+                                          (whole-words omnidiff-whole-words)
                                           (paint-reindent-moves omnidiff-paint-reindent-moves)
                                           error-callback)
   "Asynchronously run `omnidiff --mode json' on BEFORE-PATH and AFTER-PATH."
   (let ((cmd (omnidiff-engine--cli-cmd
               before-path after-path preset executable
-              whole-updates paint-reindent-moves))
+              whole-updates paint-reindent-moves whole-words))
         (ob (generate-new-buffer " *omnidiff-json-stdout*"))
         (eb (generate-new-buffer " *omnidiff-json-stderr*"))
         ep mp mdone edone done)

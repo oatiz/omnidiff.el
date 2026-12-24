@@ -19,6 +19,59 @@
 (defvar-local omnidiff-inspect--current nil)
 (defvar-local omnidiff-inspect--skip nil)
 (defvar-local omnidiff-inspect--expanded nil)
+(defvar-local omnidiff-inspect--anchor-buf nil)
+(defvar-local omnidiff-inspect--anchor-pos nil)
+
+(defun omnidiff-inspect--buffer ()
+  "Return active `*OmniDiff Inspect*' buffer for current buffer or session."
+  (cond ((derived-mode-p 'omnidiff-inspect-mode) (current-buffer))
+        ((when-let* ((s (omnidiff-dual-active-session))
+                     (b (omnidiff-dual--session-inspect-buffer s))
+                     (_ (buffer-live-p b)))
+           b))
+        (t (user-error "No active OmniDiff inspection"))))
+
+(defun omnidiff-inspect--dismiss-inline (session)
+  "Delete active inline inspection drawer overlay on SESSION if present."
+  (when (omnidiff-dual--session-p session)
+    (when-let* ((ov (omnidiff-dual--session-inspect-ov session)))
+      (when (overlayp ov) (delete-overlay ov))
+      (setf (omnidiff-dual--session-inspect-ov session) nil))))
+
+(defun omnidiff-inspect-drawer-text (&optional session)
+  "Return rendered inspection text for SESSION when open, or nil."
+  (let* ((s (or session (omnidiff-dual-active-session)))
+         (buf (and s (omnidiff-dual--session-inspect-buffer s))))
+    (when (and (buffer-live-p buf)
+               (or (let ((ov (omnidiff-dual--session-inspect-ov s)))
+                     (and (overlayp ov) (overlay-buffer ov)))
+                   (get-buffer-window buf t)))
+      (with-current-buffer buf (buffer-string)))))
+
+(defun omnidiff-inspect--sync-inline-overlay ()
+  "Mount or update inline drawer overlay for current `*OmniDiff Inspect*' buffer."
+  (when (and (eq omnidiff-dual-inspect-display 'inline)
+             (omnidiff-dual--session-p omnidiff-inspect--session)
+             (buffer-live-p omnidiff-inspect--anchor-buf))
+    (let* ((s omnidiff-inspect--session)
+           (body (string-trim-right (buffer-string)))
+           (rule (propertize "  ────────────────────────────────────────────────────────"
+                             'face 'shadow))
+           (card (concat "\n" rule "\n" body "\n" rule))
+           (old (omnidiff-dual--session-inspect-ov s)))
+      (when (overlayp old) (delete-overlay old))
+      (with-current-buffer omnidiff-inspect--anchor-buf
+        (save-excursion
+          (save-restriction
+            (widen)
+            (goto-char (omnidiff-dual--clamp
+                        (or omnidiff-inspect--anchor-pos (point))
+                        (point-min) (point-max)))
+            (let ((eol (line-end-position)))
+              (setf (omnidiff-dual--session-inspect-ov s)
+                    (omnidiff-dual--make-overlay
+                     omnidiff-inspect--anchor-buf eol eol
+                     'inspect-drawer 45 'after-string card)))))))))
 
 (defun omnidiff-inspect--other (side)
   (if (eq side 'before) 'after 'before))
@@ -326,24 +379,26 @@
                       (length group) (caadr match) (cdadr match))))
     (insert (propertize (concat "  n/p: token    TAB: " (if wrapper "toggle wrapper" "align context")
                                 (if omnidiff-inspect--skip "    s: restore skipped pair" "")
-                                "    RET: visit    q: close") 'face 'shadow))
+                                "    RET: visit    i/q: close") 'face 'shadow))
     (goto-char (point-min))
+    (omnidiff-inspect--sync-inline-overlay)
     (when-let* ((win (get-buffer-window (current-buffer)))
                 (_ (eq (window-parameter win 'window-side) 'bottom)))
       (fit-window-to-buffer win (max 6 (min 15 (/ (frame-height) 2))) 5))))
 
 (defun omnidiff-inspect--advance (step)
-  (let* ((s omnidiff-inspect--session) (hs (omnidiff-inspect--hunks s omnidiff-inspect--side))
-         (peers (and omnidiff-inspect--skip (omnidiff-inspect--updates s)))
-         (n (length hs))
-         (next (cl-loop for k from 1 to n for i = (mod (+ omnidiff-inspect--current (* step k)) n)
-                        unless (and peers
-                                    (equal (cadr (gethash (aref hs i) peers))
-                                           omnidiff-inspect--skip))
-                        return i)))
-    (unless next (user-error "All tokens match this substitution"))
-    (setq omnidiff-inspect--current next omnidiff-inspect--expanded nil)
-    (omnidiff-inspect--render)))
+  (with-current-buffer (omnidiff-inspect--buffer)
+    (let* ((s omnidiff-inspect--session) (hs (omnidiff-inspect--hunks s omnidiff-inspect--side))
+           (peers (and omnidiff-inspect--skip (omnidiff-inspect--updates s)))
+           (n (length hs))
+           (next (cl-loop for k from 1 to n for i = (mod (+ omnidiff-inspect--current (* step k)) n)
+                          unless (and peers
+                                      (equal (cadr (gethash (aref hs i) peers))
+                                             omnidiff-inspect--skip))
+                          return i)))
+      (unless next (user-error "All tokens match this substitution"))
+      (setq omnidiff-inspect--current next omnidiff-inspect--expanded nil)
+      (omnidiff-inspect--render))))
 
 (defun omnidiff-inspect-next () "Preview the next token." (interactive) (omnidiff-inspect--advance 1))
 (defun omnidiff-inspect-previous ()
@@ -352,28 +407,42 @@
   (omnidiff-inspect--advance -1))
 (defun omnidiff-inspect-expand () "Toggle local context or isolate the wrapped expression."
   (interactive)
-  (setq omnidiff-inspect--expanded (not omnidiff-inspect--expanded))
-  (omnidiff-inspect--render))
+  (with-current-buffer (omnidiff-inspect--buffer)
+    (setq omnidiff-inspect--expanded (not omnidiff-inspect--expanded))
+    (omnidiff-inspect--render)))
 
 (defun omnidiff-inspect-skip ()
   "Temporarily skip one repeated substitution in this preview only."
   (interactive)
-  (let* ((s omnidiff-inspect--session) (hs (omnidiff-inspect--hunks s omnidiff-inspect--side)))
-    (if omnidiff-inspect--skip
-        (progn (setq omnidiff-inspect--skip nil) (omnidiff-inspect--render))
-      (let ((key (cadr (gethash (aref hs omnidiff-inspect--current) (omnidiff-inspect--updates s)))))
-        (unless (and key (cdr (gethash key (gethash 'groups (omnidiff-dual--session-inspect-index s)))))
-          (user-error "Not a repeated substitution"))
-        (setq omnidiff-inspect--skip key)
-        (condition-case err (omnidiff-inspect--advance 1)
-          (user-error (setq omnidiff-inspect--skip nil) (signal (car err) (cdr err))))))))
+  (with-current-buffer (omnidiff-inspect--buffer)
+    (let* ((s omnidiff-inspect--session) (hs (omnidiff-inspect--hunks s omnidiff-inspect--side)))
+      (if omnidiff-inspect--skip
+          (progn (setq omnidiff-inspect--skip nil) (omnidiff-inspect--render))
+        (let ((key (cadr (gethash (aref hs omnidiff-inspect--current) (omnidiff-inspect--updates s)))))
+          (unless (and key (cdr (gethash key (gethash 'groups (omnidiff-dual--session-inspect-index s)))))
+            (user-error "Not a repeated substitution"))
+          (setq omnidiff-inspect--skip key)
+          (condition-case err (omnidiff-inspect--advance 1)
+            (user-error (setq omnidiff-inspect--skip nil) (signal (car err) (cdr err)))))))))
 
 (defun omnidiff-inspect-close () "Close the comparison without moving in either pane."
-  (interactive) (quit-window t))
+  (interactive)
+  (let* ((buf (ignore-errors (omnidiff-inspect--buffer)))
+         (s (or (and (buffer-live-p buf) (buffer-local-value 'omnidiff-inspect--session buf))
+                (omnidiff-dual-active-session))))
+    (when s (omnidiff-inspect--dismiss-inline s))
+    (if (derived-mode-p 'omnidiff-inspect-mode)
+        (quit-window t)
+      (when-let* ((w (and (buffer-live-p buf) (get-buffer-window buf))))
+        (quit-window t w)))))
 
 (defun omnidiff-inspect-visit () "Close the preview and visit its current source token."
   (interactive)
-  (let ((s omnidiff-inspect--session) (side omnidiff-inspect--side) (i omnidiff-inspect--current))
+  (pcase-let ((`(,s ,side ,i)
+               (with-current-buffer (omnidiff-inspect--buffer)
+                 (list omnidiff-inspect--session
+                       omnidiff-inspect--side
+                       omnidiff-inspect--current))))
     (omnidiff-inspect--check s)
     (omnidiff-inspect-close)
     (omnidiff-inspect--goto s side i)))
@@ -384,6 +453,37 @@
   "TAB" #'omnidiff-inspect-expand "s" #'omnidiff-inspect-skip
   "RET" #'omnidiff-inspect-visit "q" #'omnidiff-inspect-close)
 
+(defvar-keymap omnidiff-inspect-inline-map
+  "n" #'omnidiff-inspect-next "p" #'omnidiff-inspect-previous
+  "TAB" #'omnidiff-inspect-expand "<tab>" #'omnidiff-inspect-expand
+  "s" #'omnidiff-inspect-skip
+  "RET" #'omnidiff-inspect-visit "<return>" #'omnidiff-inspect-visit
+  "i" #'omnidiff-inspect-close "q" #'omnidiff-inspect-close)
+
+(defun omnidiff-inspect--resolve-target (s side)
+  "Resolve `(TARGET-SIDE . HUNK-INDEX)' at point or active phantom anchor."
+  (let* ((rc (omnidiff-dual--point-to-row-byte-col
+              (current-buffer) (omnidiff-dual--side-line-starts s side) (point)
+              (omnidiff-dual--side-lines-tick s side)))
+         (pst (omnidiff-dual--phantom-match-p s side (car rc))))
+    (if (and pst (not (omnidiff-engine-hunk-at
+                       (omnidiff-dual--side-json s side) (car rc) (cdr rc) t)))
+        (let* ((oside (omnidiff-change-stop-side pst))
+               (orng (omnidiff-change-stop-range pst))
+               (obuf (omnidiff-dual--side-buf s oside))
+               (opos (omnidiff-dual--row-byte-col-to-point
+                      obuf (omnidiff-dual--side-line-starts s oside)
+                      (omnidiff-json-range-start-row orng)
+                      (omnidiff-json-range-start-col orng)
+                      (omnidiff-dual--side-lines-tick s oside)))
+               (ohs (omnidiff-inspect--hunks s oside)))
+          (cons oside (with-current-buffer obuf
+                        (save-excursion
+                          (goto-char opos)
+                          (omnidiff-inspect--locate s oside ohs nil)))))
+      (let ((hs (omnidiff-inspect--hunks s side)))
+        (cons side (omnidiff-inspect--locate s side hs nil))))))
+
 (define-derived-mode omnidiff-inspect-mode special-mode "OmniDiff Inspect"
   "Read-only preview.  A token is not a revert stop."
   (setq-local truncate-lines nil buffer-undo-list t))
@@ -392,17 +492,42 @@
 (defun omnidiff-dual-inspect ()
   "Inspect the changed token at point without altering either source."
   (interactive)
-  (let* ((s (omnidiff-dual-active-session)) (side omnidiff-dual--side)
-         (hs (omnidiff-inspect--hunks s side)) (i (omnidiff-inspect--locate s side hs nil))
-         (buf (omnidiff-dual--session-inspect-buffer s)))
-    (unless (buffer-live-p buf)
-      (setq buf (generate-new-buffer "*OmniDiff Inspect*"))
-      (setf (omnidiff-dual--session-inspect-buffer s) buf))
-    (with-current-buffer buf
-      (omnidiff-inspect-mode)
-      (setq omnidiff-inspect--session s omnidiff-inspect--side side omnidiff-inspect--current i)
-      (omnidiff-inspect--render))
-    (select-window (display-buffer-in-side-window buf '((side . bottom) (window-height . 6))))))
+  (let* ((s (omnidiff-dual--require-session))
+         (side omnidiff-dual--side)
+         (abuf (current-buffer))
+         (apos (point))
+         (existing (omnidiff-dual--session-inspect-ov s)))
+    (if (and (eq omnidiff-dual-inspect-display 'inline)
+             (overlayp existing) (eq (overlay-buffer existing) abuf)
+             (= (overlay-start existing) (line-end-position)))
+        (omnidiff-inspect-close)
+      (pcase-let* ((`(,tside . ,i) (omnidiff-inspect--resolve-target s side))
+                   (buf (omnidiff-dual--session-inspect-buffer s)))
+        (unless (buffer-live-p buf)
+          (setq buf (generate-new-buffer "*OmniDiff Inspect*"))
+          (setf (omnidiff-dual--session-inspect-buffer s) buf))
+        (with-current-buffer buf
+          (omnidiff-inspect-mode)
+          (setq omnidiff-inspect--session s
+                omnidiff-inspect--side tside
+                omnidiff-inspect--current i
+                omnidiff-inspect--expanded nil
+                omnidiff-inspect--anchor-buf abuf
+                omnidiff-inspect--anchor-pos apos)
+          (omnidiff-inspect--render))
+        (if (eq omnidiff-dual-inspect-display 'inline)
+            (set-transient-map
+             omnidiff-inspect-inline-map
+             (lambda ()
+               (and (memq this-command '(omnidiff-inspect-next
+                                         omnidiff-inspect-previous
+                                         omnidiff-inspect-expand
+                                         omnidiff-inspect-skip))
+                    (let ((ov (omnidiff-dual--session-inspect-ov s)))
+                      (and (overlayp ov) (overlay-buffer ov) t))))
+             (lambda () (omnidiff-inspect--dismiss-inline s)))
+          (select-window
+           (display-buffer-in-side-window buf '((side . bottom) (window-height . 6)))))))))
 
 (provide 'omnidiff-inspect)
 ;;; omnidiff-inspect.el ends here

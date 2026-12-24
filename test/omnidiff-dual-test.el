@@ -3259,6 +3259,233 @@
               (should (eq ab (omnidiff-dual-session-after-buf s)))
               (should (equal (with-current-buffer ab (buffer-string)) "keep()\nn = 2\n")))))))))
 
-(provide 'omnidiff-dual-test)
+(ert-deftest omnidiff-dual-test/monotonic-move-scroll-and-explicit-jump ()
+  "Stepping across a moved line never teleports the opposite pane; RET visits it."
+  (omnidiff-test--with-buffer-cleanup
+    (let* ((b-lines (append '("import os" "def top():"
+                              "    trip = find_route(origin, destination, day)"
+                              "    return 1")
+                            (cl-loop for i from 1 to 70 collect (format "keep_%d = %d" i i))
+                            '("def bottom():" "    return 2")))
+           (a-lines (append '("import os" "def top():" "    return 1")
+                            (cl-loop for i from 1 to 70 collect (format "keep_%d = %d" i i))
+                            '("def bottom():"
+                              "    trip = find_route(destination, origin, day)"
+                              "    return 2")))
+           (mt-b (make-omnidiff-json-range :start-row 74 :start-col 4 :end-row 74 :end-col 47))
+           (mt-a (make-omnidiff-json-range :start-row 2 :start-col 4 :end-row 2 :end-col 47))
+           (jd (make-omnidiff-json-diff
+                :before (make-omnidiff-json-side
+                         :path "m.py"
+                         :hunks (list (omnidiff-test--make-hunk 'move 2 4 2 47 mt-b)))
+                :after (make-omnidiff-json-side
+                        :path "m.py"
+                        :hunks (list (omnidiff-test--make-hunk 'move 74 4 74 47 mt-a)))))
+           (omnidiff-dual-layout 'dual)
+           (window-min-width 4)
+           (s (omnidiff-dual-open :before-source (concat (string-join b-lines "\n") "\n")
+                                  :after-source (concat (string-join a-lines "\n") "\n")
+                                  :display-path "m.py" :json-diff jd))
+           (bb (omnidiff-dual-session-before-buf s))
+           (ab (omnidiff-dual-session-after-buf s))
+           (bw (omnidiff-dual--side-win s 'before))
+           (aw (omnidiff-dual--side-win s 'after))
+           prev-line)
+      (select-window bw)
+      (setf (omnidiff-dual--session-active-side s) 'before)
+      (with-current-buffer bb
+        (goto-char (point-min))
+        (dotimes (_ 6)
+          (set-window-point bw (point))
+          (omnidiff-dual--sync-focus-and-counterpart s nil nil)
+          (let ((aline (with-current-buffer ab (line-number-at-pos (window-point aw) t))))
+            (should (< aline 10))
+            (when prev-line (should (>= aline prev-line)))
+            (setq prev-line aline))
+          (forward-line 1))
+        ;; Explicit RET on the moved line DOES jump to L75 and round-trips back.
+        (goto-char (point-min))
+        (forward-line 2)
+        (forward-char 6)
+        (set-window-point bw (point))
+        (omnidiff-dual-jump-counterpart))
+      (should (eq (window-buffer (selected-window)) ab))
+      (with-current-buffer ab
+        (should (= (line-number-at-pos) 75))
+        (omnidiff-dual-jump-counterpart))
+      (should (eq (window-buffer (selected-window)) bb))
+      (with-current-buffer bb
+        (should (= (line-number-at-pos) 3)))
+      (omnidiff-dual-close s t))))
+
+(ert-deftest omnidiff-dual-test/anchor-pane-lock-phantom-delete-and-edit-safety ()
+  "n/p and edit-mode M-n stay in AFTER on pure deletes via phantom anchor."
+  (omnidiff-test--with-temp-dir dir
+    (omnidiff-test--with-buffer-cleanup
+      (let* ((fa (expand-file-name "a.py" dir))
+             (fb (expand-file-name "b.py" dir))
+             (omnidiff-dual-layout 'dual)
+             (window-min-width 4))
+        (with-temp-file fa (insert "x = 1\nold_deleted_line = 2\nkeep_a = 10\ny = 3\n"))
+        (with-temp-file fb (insert "x = 1\nkeep_a = 10\ny = 30\n"))
+        (let* ((s (omnidiff-dual-open :before-path fa :after-path fb
+                                      :preset 'minimal :editable-after t))
+               (ab (omnidiff-dual-session-after-buf s)))
+          (omnidiff-dual--focus-side s 'after)
+          (with-current-buffer ab
+            ;; Review mode: stepping onto pure delete stays in AFTER and shows phantom.
+            (goto-char (point-min))
+            (omnidiff-dual-next-change)
+            (should (eq (current-buffer) ab))
+            (should (overlayp (omnidiff-dual--focus-phantom-ov
+                               (omnidiff-dual--session-focus s))))
+            ;; TAB toggles inline peek of deleted source lines without leaving AFTER.
+            (let ((last-input-event 'tab))
+              (should (eq (omnidiff-dual-jump-counterpart) 'toggled-phantom)))
+            (should (nth 3 (omnidiff-dual--focus-phantom-state
+                            (omnidiff-dual--session-focus s))))
+            ;; Live edit mode: M-n over pure delete never hijacks into read-only BEFORE.
+            (omnidiff-dual-toggle-edit)
+            (goto-char (point-min))
+            (omnidiff-dual-next-change)
+            (should (eq (current-buffer) ab))
+            (should (bound-and-true-p omnidiff-dual-edit-mode))
+            (should-not (eq (key-binding (kbd "q")) #'omnidiff-dual-quit))
+            ;; C-c r restores the deleted line in-place inside AFTER.
+            (omnidiff-dual-revert-change)
+            (omnidiff-test--wait-dual s)
+            (should (string-search "old_deleted_line = 2\n" (buffer-string))))
+          (omnidiff-dual-close s t))))))
+
+(ert-deftest omnidiff-dual-test/surgical-span-revert-preserves-colocated-moves ()
+  "Reverting an inline token update preserves co-located argument swaps on the same line."
+  (dolist (preset '(minimal default extended))
+    (omnidiff-test--with-temp-dir dir
+      (omnidiff-test--with-buffer-cleanup
+        (let ((fa (expand-file-name "a.py" dir))
+              (fb (expand-file-name "b.py" dir)))
+          (with-temp-file fa
+            (insert "def inbound(source, target, day=None):\n"
+                    "    trip = route(source, target, day, limit=3)\n"
+                    "    return trip\n"))
+          (with-temp-file fb
+            (insert "def inbound(source, target, day=None):\n"
+                    "    trip = route(target, source, day, limit=5)\n"
+                    "    return trip\n"))
+          (let* ((s (omnidiff-dual-open :before-path fa :after-path fb
+                                        :preset preset :editable-after t))
+                 (ab (omnidiff-dual-session-after-buf s)))
+            (omnidiff-dual--focus-side s 'after)
+            (with-current-buffer ab
+              (goto-char (point-min))
+              (search-forward "5")
+              (backward-char 1)
+              (omnidiff-dual--sync-focus-and-counterpart s nil nil)
+              (omnidiff-dual-revert-change)
+              (omnidiff-test--wait-dual s)
+              (goto-char (point-min))
+              (forward-line 1)
+              (should (equal (buffer-substring-no-properties (pos-bol) (pos-eol))
+                             "    trip = route(target, source, day, limit=3)")))
+            (omnidiff-dual-close s t)))))))
+
+(ert-deftest omnidiff-dual-test/atomic-stage-cohesive-chrome-and-hud-capsule ()
+  "Atomic stage preserves side splits, survives display-buffer, and updates HUD."
+  (omnidiff-test--with-buffer-cleanup
+    (let ((window-min-width 4)
+          (window-min-height 3)
+          (omnidiff-dual-layout 'dual))
+      (delete-other-windows)
+      (let* ((side-buf (generate-new-buffer " *omnidiff-side-agent*"))
+             (help-buf (generate-new-buffer " *omnidiff-popup-help*"))
+             (user-ab (generate-new-buffer " *omnidiff-user-after*"))
+             (w-side (selected-window))
+             (w-stage (split-window w-side 18 'right)))
+        (set-window-buffer w-side side-buf)
+        (with-current-buffer user-ab
+          (setq-local mode-line-format '("CUSTOM-ML"))
+          (insert "def f(a, b):\n    return route(b, a, 5)\n"))
+        (select-window w-stage)
+        (let* ((m1 (make-omnidiff-json-range :start-row 1 :start-col 20 :end-row 1 :end-col 21))
+               (m2 (make-omnidiff-json-range :start-row 1 :start-col 17 :end-row 1 :end-col 18))
+               (hs (list (omnidiff-test--make-hunk 'move 1 17 1 18 m1)
+                         (omnidiff-test--make-hunk 'move 1 20 1 21 m2)
+                         (omnidiff-test--make-hunk 'update 1 23 1 24)))
+               (jd (make-omnidiff-json-diff
+                    :before (make-omnidiff-json-side :path "fares.py" :hunks hs)
+                    :after (make-omnidiff-json-side :path "fares.py" :hunks (copy-tree hs t))))
+               (s (omnidiff-dual-open :before-source "def f(a, b):\n    return route(a, b, 3)\n"
+                                      :after-buffer user-ab
+                                      :display-path "fares.py"
+                                      :json-diff jd))
+               (bb (omnidiff-dual-session-before-buf s)))
+          (should (eq omnidiff-dual-link-map-line-numbers 'inner))
+          (should (window-live-p w-side))
+          (when (fboundp 'window-atom-root)
+            (should (window-atom-root (omnidiff-dual--side-win s 'after))))
+          (display-buffer help-buf)
+          (should (window-live-p w-side))
+          (should (omnidiff-dual--dual-visible-p s))
+          (with-current-buffer bb
+            (should (string-search "Baseline" (substring-no-properties (omnidiff-dual--header-line)))))
+          (with-current-buffer user-ab
+            (should-not mode-line-format)
+            (should (equal (omnidiff-dual--hud-summary s) "update · 3→5")))
+          (omnidiff-dual-close s t)
+          (with-current-buffer user-ab
+            (should (equal mode-line-format '("CUSTOM-ML")))))))))
+
+(ert-deftest omnidiff-dual-test/viewport-virtualized-overlay-pool-and-tty-gutter ()
+  "Virtualized overlay pool caps active overlays to O(V), recycles on scroll, and paints folds."
+  (omnidiff-test--with-buffer-cleanup
+    (let* ((omnidiff-dual-layout 'dual)
+           (omnidiff-dual-virtualize-threshold 120)
+           (window-min-width 4)
+           (b-lines (cl-loop for i from 0 below 1000
+                             collect (format "val_%04d = %d" i i)))
+           (a-lines (cl-loop for i from 0 below 1000
+                             collect (if (zerop (mod i 2))
+                                         (format "val_%04d = %d" i (+ i 1000))
+                                       (format "val_%04d = %d" i i))))
+           (hs (cl-loop for i from 0 below 1000 by 2
+                        collect (omnidiff-test--make-hunk 'update i 11 i 15)))
+           (jd (make-omnidiff-json-diff
+                :before (make-omnidiff-json-side :path "big.py" :hunks hs)
+                :after (make-omnidiff-json-side :path "big.py" :hunks (copy-tree hs t))))
+           (user-ab (generate-new-buffer " *omnidiff-big-user*"))
+           (_ (with-current-buffer user-ab
+                (insert (concat (string-join a-lines "\n") "\n"))))
+           (s (omnidiff-dual-open :before-source (concat (string-join b-lines "\n") "\n")
+                                  :after-buffer user-ab
+                                  :display-path "big.py" :json-diff jd))
+           (bb (omnidiff-dual-session-before-buf s))
+           (ab (omnidiff-dual-session-after-buf s))
+           (bw (omnidiff-dual--side-win s 'before))
+           (aw (omnidiff-dual--side-win s 'after)))
+      ;; 1. TTY center gutter margins configured and active overlays bounded << 500 hunks.
+      (unless (display-graphic-p)
+        (should (equal (window-margins bw) '(nil . 1)))
+        (should (equal (window-margins aw) '(1 . nil))))
+      (let ((top-toks (omnidiff-test--token-overlays ab)))
+        (should (> (length top-toks) 10))
+        (should (< (length top-toks) 200))
+        ;; 2. Scroll to EOF: pooled overlays reuse Lisp overlay objects and cover L999.
+        (with-current-buffer ab
+          (goto-char (point-max))
+          (forward-line -5)
+          (set-window-start aw (save-excursion (forward-line -20) (point)) t)
+          (set-window-point aw (point))
+          (omnidiff-dual--sync-focus-and-counterpart s nil nil)
+          (let ((bot-toks (omnidiff-test--token-overlays ab)))
+            (should (> (length bot-toks) 10))
+            (should (< (length bot-toks) 200))
+            (should (cl-subsetp bot-toks top-toks :test #'eq))
+            (should (cl-some (lambda (ov) (>= (overlay-start ov) (pos-bol)))
+                             bot-toks)))))
+      (omnidiff-dual-close s t)
+      (should-not (buffer-live-p bb))
+      (should (buffer-live-p ab))
+      (should-not (omnidiff-test--token-overlays ab)))))
+
 (provide 'omnidiff-dual-test)
 ;;; omnidiff-dual-test.el ends here

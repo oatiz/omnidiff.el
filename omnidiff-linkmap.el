@@ -1529,7 +1529,7 @@ Keep the two directions in separate halves.  Return nil when full."
                return (max 10 (round (* h base-h))))
       (and (integerp base-h) base-h)))
 
-(defun omnidiff-linkmap-setup-bridge-buffer (buf)
+(defun omnidiff-linkmap-setup-bridge-buffer (buf &optional hide-mode-line)
   "Initialize visual chrome and face remappings on bridge buffer BUF."
   (with-current-buffer buf
     (let* ((bh (face-attribute 'default :height nil t))
@@ -1540,6 +1540,7 @@ Keep the two directions in separate halves.  Return nil when full."
                   header-line-format " "
                   mode-line-format (cond ((null dml) nil)
                                          ((equal dml "") "")
+                                         (hide-mode-line nil)
                                          (t " "))
                   window-size-fixed 'width
                   truncate-lines t

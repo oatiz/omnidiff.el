@@ -7,18 +7,26 @@
 ;; License: GPL-3.0-or-later
 
 ;;; Commentary:
-;; Native dual semantic source viewer backed by `omnidiff-engine.el' and
-;; `omnidiff-theme.el': semantic token overlays in real source buffers, active
-;; focus, counterpart cross-highlight, fringe bars, header-line minimap, live
-;; 3-pane SVG Bezier link map, unchanged-run folding, live editing, and revert.
+;; Native dual semantic source viewer backed by `omnidiff-engine.el',
+;; `omnidiff-theme.el', and `omnidiff-linkmap.el': semantic token overlays in
+;; real source buffers, active focus, counterpart cross-highlight, fringe bars,
+;; header-line minimap, live 3-pane SVG Bezier link map, unchanged-run folding,
+;; live editing, and semantic change-stop revert.
 
 ;;; Code:
 
-(require 'cl-lib) (require 'subr-x) (require 'omnidiff-engine) (require 'omnidiff-theme)
-(require 'face-remap) (require 'transient)
+(require 'cl-lib)
+(require 'subr-x)
+(require 'face-remap)
+(require 'transient)
+(require 'omnidiff-engine)
+(require 'omnidiff-theme)
+(require 'omnidiff-linkmap)
+
 (autoload 'omnidiff-dual-inspect "omnidiff-inspect" nil t)
 (autoload 'omnidiff-dual-next-token "omnidiff-inspect" nil t)
 (autoload 'omnidiff-dual-prev-token "omnidiff-inspect" nil t)
+
 (declare-function define-fringe-bitmap "fringe" (bitmap bits &optional height width align))
 (declare-function display-line-numbers-mode "display-line-numbers" (&optional arg))
 (declare-function image-type-available-p "image" (type))
@@ -26,1839 +34,3865 @@
 (declare-function tab-bar-new-tab "tab-bar" (&optional arg from-number))
 (declare-function tab-bar-close-tab "tab-bar" (&optional arg to-index))
 (declare-function tab-bar-tabs "tab-bar" (&optional frame))
-(defvar display-line-numbers-mode) (defvar delayed-mode-hooks)
-(defvar enable-dir-local-variables) (defvar tab-bar-mode)
 
-(eval-when-compile
-  (defun od--binds (pfx obj slots)
-    (mapcar (lambda (sl) (list (if (consp sl) (car sl) sl) (list (intern (format "%s%s" pfx (if (consp sl) (cadr sl) sl))) obj))) slots))
-  (dolist (sp '((od--ws "omnidiff-dual--session-") (od--wp "omnidiff-dual--pane-") (od--wlb "omnidiff-dual--link-block-")))
-    (eval `(defmacro ,(car sp) (o slots &rest b) (declare (indent 2)) `(cl-symbol-macrolet ,(od--binds ,(cadr sp) o slots) ,@b))))
-  (dolist (sp '((od--ss "omnidiff-dual--session-") (od--ps "omnidiff-dual--pane-")))
-    (eval `(defmacro ,(car sp) (o &rest kvs) (declare (indent 1))
-             `(setf ,@(cl-loop for (k v) on kvs by #'cddr append `((,(intern (format "%s%s" ,(cadr sp) k)) ,o) ,v))))))
-  (dolist (sp '((od--s "omnidiff-dual--session-") (od--p "omnidiff-dual--pane-") (od--lb "omnidiff-dual--link-block-")
-                (od--r "omnidiff-json-range-") (od--h "omnidiff-json-hunk-") (od--js "omnidiff-json-side-")
-                (od--jd "omnidiff-json-diff-") (od--st "omnidiff-change-stop-")))
-    (eval `(defmacro ,(car sp) (o sl) `(,(intern (format "%s%s" ,(cadr sp) sl)) ,o))))
-  (defmacro od--pl (pl binds &rest b) (declare (indent 2))
-    (let ((pv (gensym "pl")))
-      `(let* ((,pv ,pl) ,@(mapcar (lambda (x) (list (if (consp x) (car x) x) `(plist-get ,pv ,(intern (format ":%s" (if (consp x) (cadr x) x)))))) binds)) ,@b)))
-  (defmacro od--clamp (v lo hi) `(max ,lo (min ,hi ,v)))
-  (defmacro od--ww (buf &rest b) (declare (indent 1)) `(with-current-buffer ,buf (save-restriction (widen) ,@b)))
-  (defmacro od--other (side) `(if (eq ,side 'before) 'after 'before))
-  (defmacro od--ne-p (r) `(and (omnidiff-engine-range-last-row ,r) t))
-  (defmacro od--plc (p) `(let ((p ,p)) (omnidiff-dual--logical-line-count (od--p p buf) (od--p p line-starts))))
-  (defmacro od--sjson (s side) `(when-let* ((d (od--s ,s json-diff))) (if (eq ,side 'before) (od--jd d before) (od--jd d after))))
-  (defmacro od--str-bom-p (x) `(let ((s ,x)) (and (stringp s) (> (length s) 0) (= (aref s 0) #xfeff))))
-  (defmacro od--strip-bom (x) `(let ((s ,x)) (if (od--str-bom-p s) (substring s 1) s)))
-  (defmacro od--eff-layout (s)
-    `(pcase (od--s ,s layout) ('dual 'dual) ('single 'single) (_ (if (>= (frame-width) omnidiff-dual-min-width) 'dual 'single))))
-  (defmacro od--lm-active-p (s)
-    `(let ((s ,s)) (and (omnidiff-dual--session-p s) (od--s s show-link-map) (eq (od--eff-layout s) 'dual)
-                        (omnidiff-dual--link-map-capable-p) (buffer-live-p (od--s s bridge-buf)))))
-  (defmacro od--expand (pos) `(when-let* ((ov (omnidiff-dual--fold-overlay-at ,pos))) (od--del-fold ov) t))
-  (defmacro od--req () `(or (omnidiff-dual-active-session) (user-error "No active OmniDiff dual session in this buffer")))
-  (defmacro od--defcustoms (&rest specs)
-    (cons 'progn
-          (cl-loop for (sym val type doc . r) in specs
-                   for ty = (pcase type ('b ''boolean) ('n ''natnum) ('h ''hook)
-                              (`(:ch . ,cs) `(quote (choice ,@(mapcar (lambda (c) (if (consp c) `(const :tag ,(cadr c) ,(car c)) c)) cs))))
-                              (_ type))
-                   collect `(defcustom ,(intern (format "omnidiff-dual-%s" sym)) ,val ,doc :type ,ty :group 'omnidiff ,@r))))
-  (defmacro od--def-accessors ()
-    `(progn
-       ,@(cl-loop for side in '(before after) append
-                  (cl-loop for slot in '(buf path label) collect
-                           `(defun ,(intern (format "omnidiff-dual-session-%s-%s" side slot)) (session)
-                              ,(format "Return %s %s for SESSION." (upcase (symbol-name side)) slot)
-                              (,(intern (format "omnidiff-dual--pane-%s" slot)) (,(intern (format "omnidiff-dual--session-%s-pane" side)) session)))))
-       ,@(cl-loop for s in '(buf win line-starts lines-tick) collect
-                  `(defun ,(intern (format "omnidiff-dual--side-%s" s)) (session side)
-                     ,(format "Return pane %s on SIDE for SESSION." s)
-                     (,(intern (format "omnidiff-dual--pane-%s" s)) (omnidiff-dual--pane session side))))))
-  (defmacro od--def-cmds (&rest specs)
-    (cons 'progn
-          (cl-loop for sp in specs collect
-                   (pcase sp
-                     (`(cmd ,n ,doc . ,b) `(defun ,(intern (format "omnidiff-dual-%s" n)) () ,doc (interactive) ,@b))
-                     (`(cb ,n ,k ,msg ,doc) `(defun ,(intern (format "omnidiff-dual-%s" n)) () ,doc (interactive) (omnidiff-dual--invoke-callback (od--req) ,k ,msg)))
-                     (`(tog ,n ,sl ,lbl ,doc . ,b)
-                      `(defun ,(intern (format "omnidiff-dual-%s" n)) () ,doc (interactive)
-                         (let* ((session (od--req)) (next (not (od--s session ,sl))))
-                           (setf (od--s session ,sl) next) ,@b (message "OmniDiff %s: %s" ,lbl (if next "on" "off")) next)))))))
-  (defmacro od--kmap (&rest pairs)
-    `(omnidiff-dual--make-keymap (list ,@(mapcar (lambda (p) `(cons ,(car p) ',(intern (format "omnidiff-dual-%s" (cdr p))))) pairs))))
-  (defmacro od--def-menu (groups)
-    `(transient-define-prefix omnidiff-dual-menu () "Interactive command menu for OmniDiff Dual."
-       [:description (lambda () (if-let* ((s (omnidiff-dual-active-session)))
-                                    (format "OmniDiff Dual — %s (%s%s)" (or (od--s s display-path) "diff")
-                                            (od--eff-layout s) (if (od--s s editing-p) " · EDIT" ""))
-                                  "OmniDiff Dual"))
-        ,@(cl-loop for (title . items) in groups collect
-                   (apply #'vector title
-                          (cl-loop for it in items collect
-                                   (pcase it
-                                     (`(,k ,lbl ,cmd) `(,k ,lbl ,(intern (format "omnidiff-dual-%s" cmd))))
-                                     (`(,k :cb ,lbl ,cmd)
-                                      `(,k ,lbl ,(intern (format "omnidiff-dual-%s" cmd))
-                                           :if (lambda () (omnidiff-dual--review-action-p
-                                                           (omnidiff-dual-active-session) ,(intern (format ":%s" cmd))))))
-                                     (`(,k :tog ,lbl ,sl ,cmd)
-                                      `(,k (lambda () (let ((s (omnidiff-dual-active-session))) (format "%s [%s]" ,lbl (if (and s (od--s s ,sl)) "on" "off"))))
-                                           ,(intern (format "omnidiff-dual-%s" cmd))))
-                                     (`(,k :fn ,lbl ,expr ,cmd)
-                                      `(,k (lambda () (format "%s [%s]" ,lbl ,expr)) ,(intern (format "omnidiff-dual-%s" cmd))))))))])))
+(defvar display-line-numbers-mode)
+(defvar delayed-mode-hooks)
+(defvar tab-bar-mode)
+(defvar major-mode-remap-alist)
+(defvar enable-dir-local-variables)
+(defvar rng-nxml-auto-validate-flag)
+(defvar font-lock-mode-hook)
+(defvar python-indent-guess-indent-offset)
+(defvar vc-handled-backends)
+(defvar after-change-major-mode-hook)
 
-;;; Customization
-(od--defcustoms
- (layout 'auto (:ch (auto "Auto (width threshold)") (dual "Dual (side by side)") (single "Single (one pane)")) "Pane layout for the dual viewer: `auto', `dual', or `single'.")
- (min-width 100 n "Minimum frame width in columns for `auto' layout to show dual panes.")
- (show-minimap t b "When non-nil, show a compact change-distribution minimap in the header.")
- (show-fringe t b "When non-nil, show slim fringe colored bars on changed lines in GUI.")
- (show-link-map t b "When non-nil, show an SVG link map with brackets between dual GUI panes.")
- (link-map-width 52 n "Target pixel width of the center SVG link-map bridge window.")
- (link-map-line-numbers 'outer (:ch (outer "Outer edges (seamless center bridge)") (inner "Standard left side on both panes") (none "Hidden while link map is active"))
-  "Line-number placement with link map: `outer', `inner', or `none'.")
- (link-map-show-moves t b "When non-nil, draw dashed Bezier arrows for `move' blocks."
-  :set (lambda (sym val) (set-default sym val) (when (and (featurep 'omnidiff-dual) (fboundp 'omnidiff-dual--refresh-link-maps)) (omnidiff-dual--refresh-link-maps))))
- (link-map-min-move-bytes 6 n "Minimum non-whitespace byte span for single-line `move' arcs in the link map."
-  :set (lambda (sym val) (set-default sym val) (when (and (featurep 'omnidiff-dual) (fboundp 'omnidiff-dual--rebuild-link-maps)) (omnidiff-dual--rebuild-link-maps))))
- (fold-unchanged nil (:ch (nil "Full source (unfolded)") (auto "Auto-fold large files") (t "Always fold unchanged runs")) "Initial folding policy for unchanged runs: nil, `auto', or t.")
- (context-lines 5 n "Number of unchanged context lines kept visible around each changed hunk.")
- (auto-fold-lines 600 n "Line count threshold above which `auto' folding collapses unchanged runs.")
- (sync-scroll t b "When non-nil, keep the counterpart line aligned in the opposite pane.")
- (highlight-counterpart t b "When non-nil, highlight the counterpart range in the opposite pane.")
- (live-update 'on-save (:ch (nil "Manual only") (on-save "On save") (idle "On idle and save")) "When to recompute overlays while editing AFTER: nil, `on-save', or `idle'.")
- (live-delay 0.35 'number "Idle delay in seconds before recomputing overlays in `idle' live mode.")
- (window-setup 'current-frame (:ch (current-frame "Current frame") (new-tab "New tab-bar tab") (function :tag "Custom setup function"))
-  "How `omnidiff-dual-open' arranges windows: `current-frame', `new-tab', or fn.")
- (syntax-max-bytes (* 512 1024) n "Maximum buffer size in bytes for automatic syntax highlighting.")
- (after-diff-hook nil h "Normal hook run after a dual session finishes applying a diff."))
+(defcustom omnidiff-dual-layout 'auto
+  "Pane layout for the dual viewer: `auto', `dual', or `single'."
+  :type '(choice (const :tag "Auto (width threshold)" auto)
+                 (const :tag "Dual (side by side)" dual)
+                 (const :tag "Single (one pane)" single))
+  :group 'omnidiff)
 
-;;; Pane, session & buffer-local state
-(cl-defstruct (omnidiff-dual--pane (:copier nil)) "Per-side pane runtime state."
-  buf win (owns-buf-p nil :type boolean) path label line-starts lines-tick
-  (has-bom nil :type boolean) (orig-state nil :type list) header-cache)
-(cl-defstruct (omnidiff-dual--link-block (:copier nil)) "Paired 0-based right-open row intervals."
-  (op 'update :type symbol) (b0 0 :type integer) (b1 0 :type integer) (a0 0 :type integer) (a1 0 :type integer)
-  stop-index (stops nil :type list) (inline-p nil :type boolean)
-  (b-touched-p nil :type boolean) (a-touched-p nil :type boolean))
-(cl-defstruct (omnidiff-dual--session (:copier nil)) "Runtime state for a dual semantic source viewer session."
-  (id 0 :type integer) (before-pane (make-omnidiff-dual--pane)) (after-pane (make-omnidiff-dual--pane))
-  display-path json-diff alignment (stops nil :type list) (stop-index 0 :type integer)
-  (preset 'default :type symbol) (whole-updates nil :type boolean) (paint-reindent-moves nil :type boolean)
-  (layout 'auto :type symbol) (active-side 'after :type symbol) (fold-unchanged nil :type boolean)
-  (show-minimap t :type boolean) (show-syntax t :type boolean) (show-cross-highlight t :type boolean)
-  (show-link-map t :type boolean) bridge-buf bridge-win (link-blocks nil :type list)
-  link-map-timer link-map-cache-key (link-map-hitboxes nil :type list)
-  (link-map-w 0 :type integer) (link-map-h 0 :type integer) (fold-rev 0 :type integer)
-  right-lineno-cache saved-winconf saved-winconf-tab (created-tab-p nil :type boolean)
-  created-tab-frame created-tab-id tmpdir live-timer active-proc (request-seq 0 :type integer)
-  (editable-after-p nil :type boolean) (editing-p nil :type boolean) (nav-callbacks nil :type list)
-  minimap-cache (active-ovs nil :type list) (cross-ovs nil :type list) last-cursor-state sync-cache last-jump
-  inspect-buffer inspect-index
-  (mutated-p nil :type boolean) (tearing-down-p nil :type boolean))
-(defvar omnidiff-dual--sessions nil "Active `omnidiff-dual--session' instances.")
-(defvar omnidiff-dual--next-id 0) (defvar omnidiff-dual--in-post-command nil) (defvar omnidiff-dual--fringe-bitmap-defined nil)
-(defvar-local omnidiff-dual--session nil "Active dual session for current buffer.")
-(defvar-local omnidiff-dual--side nil "Pane side (`before' or `after') for buffer.")
+(defcustom omnidiff-dual-min-width 100
+  "Minimum frame width in columns for `auto' layout to show dual panes."
+  :type 'natnum
+  :group 'omnidiff)
+
+(defcustom omnidiff-dual-show-minimap t
+  "When non-nil, show a compact change-distribution minimap in the header."
+  :type 'boolean
+  :group 'omnidiff)
+
+(defcustom omnidiff-dual-show-fringe t
+  "When non-nil, show slim fringe colored bars on changed lines in GUI."
+  :type 'boolean
+  :group 'omnidiff)
+
+(defcustom omnidiff-dual-show-link-map t
+  "When non-nil, show an SVG link map with brackets between dual GUI panes."
+  :type 'boolean
+  :group 'omnidiff)
+
+(defcustom omnidiff-dual-link-map-width 52
+  "Target pixel width of the center SVG link-map bridge window."
+  :type 'natnum
+  :group 'omnidiff)
+
+(defcustom omnidiff-dual-link-map-line-numbers 'outer
+  "Line-number placement with link map: `outer', `inner', or `none'."
+  :type '(choice (const :tag "Outer edges (seamless center bridge)" outer)
+                 (const :tag "Standard left side on both panes" inner)
+                 (const :tag "Hidden while link map is active" none))
+  :group 'omnidiff)
+
+(defcustom omnidiff-dual-link-map-show-moves t
+  "When non-nil, draw dashed Bezier arrows for `move' blocks."
+  :type 'boolean
+  :group 'omnidiff
+  :set (lambda (sym val)
+         (set-default sym val)
+         (when (and (featurep 'omnidiff-dual)
+                    (fboundp 'omnidiff-dual--refresh-link-maps))
+           (omnidiff-dual--refresh-link-maps))))
+
+(defcustom omnidiff-dual-link-map-min-move-bytes 6
+  "Minimum non-whitespace byte span for single-line `move' arcs in the link map."
+  :type 'natnum
+  :group 'omnidiff
+  :set (lambda (sym val)
+         (set-default sym val)
+         (when (and (featurep 'omnidiff-dual)
+                    (fboundp 'omnidiff-dual--rebuild-link-maps))
+           (omnidiff-dual--rebuild-link-maps))))
+
+(defcustom omnidiff-dual-fold-unchanged nil
+  "Initial folding policy for unchanged runs: nil, `auto', or t."
+  :type '(choice (const :tag "Full source (unfolded)" nil)
+                 (const :tag "Auto-fold large files" auto)
+                 (const :tag "Always fold unchanged runs" t))
+  :group 'omnidiff)
+
+(defcustom omnidiff-dual-context-lines 5
+  "Number of unchanged context lines kept visible around each changed hunk."
+  :type 'natnum
+  :group 'omnidiff)
+
+(defcustom omnidiff-dual-auto-fold-lines 600
+  "Line count threshold above which `auto' folding collapses unchanged runs."
+  :type 'natnum
+  :group 'omnidiff)
+
+(defcustom omnidiff-dual-sync-scroll t
+  "When non-nil, keep the counterpart line aligned in the opposite pane."
+  :type 'boolean
+  :group 'omnidiff)
+
+(defcustom omnidiff-dual-highlight-counterpart t
+  "When non-nil, highlight the counterpart range in the opposite pane."
+  :type 'boolean
+  :group 'omnidiff)
+
+(defcustom omnidiff-dual-live-update 'on-save
+  "When to recompute overlays while editing AFTER: nil, `on-save', or `idle'."
+  :type '(choice (const :tag "Manual only" nil)
+                 (const :tag "On save" on-save)
+                 (const :tag "On idle and save" idle))
+  :group 'omnidiff)
+
+(defcustom omnidiff-dual-live-delay 0.35
+  "Idle delay in seconds before recomputing overlays in `idle' live mode."
+  :type 'number
+  :group 'omnidiff)
+
+(defcustom omnidiff-dual-window-setup 'current-frame
+  "How `omnidiff-dual-open' arranges windows: `current-frame', `new-tab', or fn."
+  :type '(choice (const :tag "Current frame" current-frame)
+                 (const :tag "New tab-bar tab" new-tab)
+                 (function :tag "Custom setup function"))
+  :group 'omnidiff)
+
+(defcustom omnidiff-dual-syntax-max-bytes (* 512 1024)
+  "Maximum buffer size in bytes for automatic syntax highlighting."
+  :type 'natnum
+  :group 'omnidiff)
+
+(defcustom omnidiff-dual-after-diff-hook nil
+  "Normal hook run after a dual session finishes applying a diff."
+  :type 'hook
+  :group 'omnidiff)
+
+(defcustom omnidiff-dual-mode-hook nil
+  "Hook run after entering or leaving `omnidiff-dual-mode'."
+  :type 'hook
+  :group 'omnidiff)
+
+(defcustom omnidiff-dual-edit-mode-hook nil
+  "Hook run after entering or leaving `omnidiff-dual-edit-mode'."
+  :type 'hook
+  :group 'omnidiff)
+
+(cl-defstruct (omnidiff-dual--pane (:copier nil))
+  "Per-side pane runtime state."
+  buf
+  win
+  (owns-buf-p nil :type boolean)
+  path
+  label
+  line-starts
+  lines-tick
+  (has-bom nil :type boolean)
+  (orig-state nil :type list)
+  header-cache
+  right-lineno-cache)
+
+(cl-defstruct (omnidiff-dual--snapshot (:copier nil))
+  "Generational diff snapshot swapped atomically on `omnidiff-dual--apply-diff'."
+  json-diff
+  alignment
+  (stops nil :type list)
+  (stop-index 0 :type integer)
+  stop-index-cache
+  minimap-cache
+  inspect-index
+  (fold-rev 0 :type integer)
+  last-jump)
+
+(cl-defstruct (omnidiff-dual--winrestore (:copier nil))
+  "Window configuration and tab-bar state restored when closing a session."
+  saved-winconf
+  saved-winconf-tab
+  (created-tab-p nil :type boolean)
+  created-tab-frame
+  created-tab-id)
+
+(cl-defstruct (omnidiff-dual--focus (:copier nil))
+  "Transient cursor, active/cross highlight overlay, and inspection buffer state."
+  (active-ovs nil :type list)
+  (cross-ovs nil :type list)
+  last-cursor-state
+  sync-cache
+  inspect-buffer)
+
+(cl-defstruct (omnidiff-dual--prefs (:copier nil))
+  "Session-scoped diff flags and view display toggles."
+  (preset 'default :type symbol)
+  (whole-updates nil :type boolean)
+  (paint-reindent-moves nil :type boolean)
+  (layout 'auto :type symbol)
+  (fold-unchanged nil :type boolean)
+  (show-minimap t :type boolean)
+  (show-syntax t :type boolean)
+  (show-cross-highlight t :type boolean))
+
+(cl-defstruct (omnidiff-dual--session
+               (:copier nil)
+               (:constructor omnidiff-dual--make-session-raw))
+  "Runtime state for a dual semantic source viewer session."
+  (id 0 :type integer)
+  (before-pane (make-omnidiff-dual--pane))
+  (after-pane (make-omnidiff-dual--pane))
+  display-path
+  (snapshot (make-omnidiff-dual--snapshot))
+  (linkmap (make-omnidiff-linkmap--state))
+  (winrestore (make-omnidiff-dual--winrestore))
+  (focus (make-omnidiff-dual--focus))
+  (prefs (make-omnidiff-dual--prefs))
+  (active-side 'after :type symbol)
+  tmpdir
+  live-timer
+  active-proc
+  (request-seq 0 :type integer)
+  (editable-after-p nil :type boolean)
+  (editing-p nil :type boolean)
+  (nav-callbacks nil :type list)
+  (mutated-p nil :type boolean)
+  (tearing-down-p nil :type boolean))
+
+(cl-defun make-omnidiff-dual--session
+    (&key (id 0)
+          (before-pane (make-omnidiff-dual--pane))
+          (after-pane (make-omnidiff-dual--pane))
+          display-path
+          json-diff alignment stops (stop-index 0)
+          (preset 'default) whole-updates paint-reindent-moves
+          (layout 'auto) (active-side 'after) fold-unchanged
+          (show-minimap t) (show-syntax t) (show-cross-highlight t)
+          (show-link-map t)
+          editable-after-p editing-p nav-callbacks)
+  "Construct an `omnidiff-dual--session' with initialized sub-structs."
+  (omnidiff-dual--make-session-raw
+   :id id
+   :before-pane before-pane
+   :after-pane after-pane
+   :display-path display-path
+   :snapshot (make-omnidiff-dual--snapshot
+              :json-diff json-diff :alignment alignment
+              :stops stops :stop-index stop-index)
+   :linkmap (make-omnidiff-linkmap--state :show-p (and show-link-map t))
+   :winrestore (make-omnidiff-dual--winrestore)
+   :focus (make-omnidiff-dual--focus)
+   :prefs (make-omnidiff-dual--prefs
+           :preset preset
+           :whole-updates (and whole-updates t)
+           :paint-reindent-moves (and paint-reindent-moves t)
+           :layout layout
+           :fold-unchanged (and fold-unchanged t)
+           :show-minimap (and show-minimap t)
+           :show-syntax (and show-syntax t)
+           :show-cross-highlight (and show-cross-highlight t))
+   :active-side active-side
+   :editable-after-p (and editable-after-p t)
+   :editing-p (and editing-p t)
+   :nav-callbacks nav-callbacks))
+
+(defsubst omnidiff-dual--session-json-diff (s)
+  (omnidiff-dual--snapshot-json-diff (omnidiff-dual--session-snapshot s)))
+(gv-define-setter omnidiff-dual--session-json-diff (v s)
+  `(setf (omnidiff-dual--snapshot-json-diff (omnidiff-dual--session-snapshot ,s)) ,v))
+
+(defsubst omnidiff-dual--session-alignment (s)
+  (omnidiff-dual--snapshot-alignment (omnidiff-dual--session-snapshot s)))
+(gv-define-setter omnidiff-dual--session-alignment (v s)
+  `(setf (omnidiff-dual--snapshot-alignment (omnidiff-dual--session-snapshot ,s)) ,v))
+
+(defsubst omnidiff-dual--session-stops (s)
+  (omnidiff-dual--snapshot-stops (omnidiff-dual--session-snapshot s)))
+(gv-define-setter omnidiff-dual--session-stops (v s)
+  `(setf (omnidiff-dual--snapshot-stops (omnidiff-dual--session-snapshot ,s)) ,v))
+
+(defsubst omnidiff-dual--session-stop-index (s)
+  (omnidiff-dual--snapshot-stop-index (omnidiff-dual--session-snapshot s)))
+(gv-define-setter omnidiff-dual--session-stop-index (v s)
+  `(setf (omnidiff-dual--snapshot-stop-index (omnidiff-dual--session-snapshot ,s)) ,v))
+
+(defsubst omnidiff-dual--session-stop-index-cache (s)
+  (omnidiff-dual--snapshot-stop-index-cache (omnidiff-dual--session-snapshot s)))
+(gv-define-setter omnidiff-dual--session-stop-index-cache (v s)
+  `(setf (omnidiff-dual--snapshot-stop-index-cache (omnidiff-dual--session-snapshot ,s)) ,v))
+
+(defsubst omnidiff-dual--session-minimap-cache (s)
+  (omnidiff-dual--snapshot-minimap-cache (omnidiff-dual--session-snapshot s)))
+(gv-define-setter omnidiff-dual--session-minimap-cache (v s)
+  `(setf (omnidiff-dual--snapshot-minimap-cache (omnidiff-dual--session-snapshot ,s)) ,v))
+
+(defsubst omnidiff-dual--session-inspect-index (s)
+  (omnidiff-dual--snapshot-inspect-index (omnidiff-dual--session-snapshot s)))
+(gv-define-setter omnidiff-dual--session-inspect-index (v s)
+  `(setf (omnidiff-dual--snapshot-inspect-index (omnidiff-dual--session-snapshot ,s)) ,v))
+
+(defsubst omnidiff-dual--session-fold-rev (s)
+  (omnidiff-dual--snapshot-fold-rev (omnidiff-dual--session-snapshot s)))
+(gv-define-setter omnidiff-dual--session-fold-rev (v s)
+  `(setf (omnidiff-dual--snapshot-fold-rev (omnidiff-dual--session-snapshot ,s)) ,v))
+
+(defsubst omnidiff-dual--session-last-jump (s)
+  (omnidiff-dual--snapshot-last-jump (omnidiff-dual--session-snapshot s)))
+(gv-define-setter omnidiff-dual--session-last-jump (v s)
+  `(setf (omnidiff-dual--snapshot-last-jump (omnidiff-dual--session-snapshot ,s)) ,v))
+
+(defsubst omnidiff-dual--session-show-link-map (s)
+  (omnidiff-linkmap--state-show-p (omnidiff-dual--session-linkmap s)))
+(gv-define-setter omnidiff-dual--session-show-link-map (v s)
+  `(setf (omnidiff-linkmap--state-show-p (omnidiff-dual--session-linkmap ,s)) ,v))
+
+(defsubst omnidiff-dual--session-bridge-buf (s)
+  (omnidiff-linkmap--state-bridge-buf (omnidiff-dual--session-linkmap s)))
+(gv-define-setter omnidiff-dual--session-bridge-buf (v s)
+  `(setf (omnidiff-linkmap--state-bridge-buf (omnidiff-dual--session-linkmap ,s)) ,v))
+
+(defsubst omnidiff-dual--session-bridge-win (s)
+  (omnidiff-linkmap--state-bridge-win (omnidiff-dual--session-linkmap s)))
+(gv-define-setter omnidiff-dual--session-bridge-win (v s)
+  `(setf (omnidiff-linkmap--state-bridge-win (omnidiff-dual--session-linkmap ,s)) ,v))
+
+(defsubst omnidiff-dual--session-link-blocks (s)
+  (omnidiff-linkmap--state-blocks (omnidiff-dual--session-linkmap s)))
+(gv-define-setter omnidiff-dual--session-link-blocks (v s)
+  `(setf (omnidiff-linkmap--state-blocks (omnidiff-dual--session-linkmap ,s)) ,v))
+
+(defsubst omnidiff-dual--session-link-map-timer (s)
+  (omnidiff-linkmap--state-timer (omnidiff-dual--session-linkmap s)))
+(gv-define-setter omnidiff-dual--session-link-map-timer (v s)
+  `(setf (omnidiff-linkmap--state-timer (omnidiff-dual--session-linkmap ,s)) ,v))
+
+(defsubst omnidiff-dual--session-link-map-hitboxes (s)
+  (omnidiff-linkmap--state-hitboxes (omnidiff-dual--session-linkmap s)))
+(gv-define-setter omnidiff-dual--session-link-map-hitboxes (v s)
+  `(setf (omnidiff-linkmap--state-hitboxes (omnidiff-dual--session-linkmap ,s)) ,v))
+
+(defsubst omnidiff-dual--session-link-map-w (s)
+  (omnidiff-linkmap--state-width (omnidiff-dual--session-linkmap s)))
+(gv-define-setter omnidiff-dual--session-link-map-w (v s)
+  `(setf (omnidiff-linkmap--state-width (omnidiff-dual--session-linkmap ,s)) ,v))
+
+(defsubst omnidiff-dual--session-link-map-h (s)
+  (omnidiff-linkmap--state-height (omnidiff-dual--session-linkmap s)))
+(gv-define-setter omnidiff-dual--session-link-map-h (v s)
+  `(setf (omnidiff-linkmap--state-height (omnidiff-dual--session-linkmap ,s)) ,v))
+
+(defsubst omnidiff-dual--session-active-ovs (s)
+  (omnidiff-dual--focus-active-ovs (omnidiff-dual--session-focus s)))
+(gv-define-setter omnidiff-dual--session-active-ovs (v s)
+  `(setf (omnidiff-dual--focus-active-ovs (omnidiff-dual--session-focus ,s)) ,v))
+
+(defsubst omnidiff-dual--session-cross-ovs (s)
+  (omnidiff-dual--focus-cross-ovs (omnidiff-dual--session-focus s)))
+(gv-define-setter omnidiff-dual--session-cross-ovs (v s)
+  `(setf (omnidiff-dual--focus-cross-ovs (omnidiff-dual--session-focus ,s)) ,v))
+
+(defsubst omnidiff-dual--session-last-cursor-state (s)
+  (omnidiff-dual--focus-last-cursor-state (omnidiff-dual--session-focus s)))
+(gv-define-setter omnidiff-dual--session-last-cursor-state (v s)
+  `(setf (omnidiff-dual--focus-last-cursor-state (omnidiff-dual--session-focus ,s)) ,v))
+
+(defsubst omnidiff-dual--session-sync-cache (s)
+  (omnidiff-dual--focus-sync-cache (omnidiff-dual--session-focus s)))
+(gv-define-setter omnidiff-dual--session-sync-cache (v s)
+  `(setf (omnidiff-dual--focus-sync-cache (omnidiff-dual--session-focus ,s)) ,v))
+
+(defsubst omnidiff-dual--session-inspect-buffer (s)
+  (omnidiff-dual--focus-inspect-buffer (omnidiff-dual--session-focus s)))
+(gv-define-setter omnidiff-dual--session-inspect-buffer (v s)
+  `(setf (omnidiff-dual--focus-inspect-buffer (omnidiff-dual--session-focus ,s)) ,v))
+
+(defsubst omnidiff-dual--session-preset (s)
+  (omnidiff-dual--prefs-preset (omnidiff-dual--session-prefs s)))
+(gv-define-setter omnidiff-dual--session-preset (v s)
+  `(setf (omnidiff-dual--prefs-preset (omnidiff-dual--session-prefs ,s)) ,v))
+
+(defsubst omnidiff-dual--session-whole-updates (s)
+  (omnidiff-dual--prefs-whole-updates (omnidiff-dual--session-prefs s)))
+(gv-define-setter omnidiff-dual--session-whole-updates (v s)
+  `(setf (omnidiff-dual--prefs-whole-updates (omnidiff-dual--session-prefs ,s)) ,v))
+
+(defsubst omnidiff-dual--session-paint-reindent-moves (s)
+  (omnidiff-dual--prefs-paint-reindent-moves (omnidiff-dual--session-prefs s)))
+(gv-define-setter omnidiff-dual--session-paint-reindent-moves (v s)
+  `(setf (omnidiff-dual--prefs-paint-reindent-moves (omnidiff-dual--session-prefs ,s)) ,v))
+
+(defsubst omnidiff-dual--session-layout (s)
+  (omnidiff-dual--prefs-layout (omnidiff-dual--session-prefs s)))
+(gv-define-setter omnidiff-dual--session-layout (v s)
+  `(setf (omnidiff-dual--prefs-layout (omnidiff-dual--session-prefs ,s)) ,v))
+
+(defsubst omnidiff-dual--session-fold-unchanged (s)
+  (omnidiff-dual--prefs-fold-unchanged (omnidiff-dual--session-prefs s)))
+(gv-define-setter omnidiff-dual--session-fold-unchanged (v s)
+  `(setf (omnidiff-dual--prefs-fold-unchanged (omnidiff-dual--session-prefs ,s)) ,v))
+
+(defsubst omnidiff-dual--session-show-minimap (s)
+  (omnidiff-dual--prefs-show-minimap (omnidiff-dual--session-prefs s)))
+(gv-define-setter omnidiff-dual--session-show-minimap (v s)
+  `(setf (omnidiff-dual--prefs-show-minimap (omnidiff-dual--session-prefs ,s)) ,v))
+
+(defsubst omnidiff-dual--session-show-syntax (s)
+  (omnidiff-dual--prefs-show-syntax (omnidiff-dual--session-prefs s)))
+(gv-define-setter omnidiff-dual--session-show-syntax (v s)
+  `(setf (omnidiff-dual--prefs-show-syntax (omnidiff-dual--session-prefs ,s)) ,v))
+
+(defsubst omnidiff-dual--session-show-cross-highlight (s)
+  (omnidiff-dual--prefs-show-cross-highlight (omnidiff-dual--session-prefs s)))
+(gv-define-setter omnidiff-dual--session-show-cross-highlight (v s)
+  `(setf (omnidiff-dual--prefs-show-cross-highlight (omnidiff-dual--session-prefs ,s)) ,v))
+
+(defvar omnidiff-dual--sessions nil
+  "Active `omnidiff-dual--session' instances.")
+
+(defvar omnidiff-dual--next-id 0
+  "Monotonically increasing session ID counter.")
+
+(defvar omnidiff-dual--in-post-command nil
+  "Re-entrancy guard for `omnidiff-dual--post-command'.")
+
+(defvar omnidiff-dual--fringe-bitmap-defined nil
+  "Non-nil once per-operation fringe bitmaps are registered.")
+
+(defvar omnidiff-dual--emulation-alist nil
+  "Emulation keymap alist giving `omnidiff-dual-mode' review precedence.")
+
+(defvar-local omnidiff-dual--session nil
+  "Active dual session for the current buffer.")
+
+(defvar-local omnidiff-dual--side nil
+  "Pane side (`before' or `after') for the current buffer.")
 
 ;;;###autoload
 (defun omnidiff-dual-active-session ()
   "Return the active `omnidiff-dual--session' for the current buffer, or nil."
-  (when (and (omnidiff-dual--session-p omnidiff-dual--session) (memq omnidiff-dual--session omnidiff-dual--sessions))
+  (when (and (omnidiff-dual--session-p omnidiff-dual--session)
+             (memq omnidiff-dual--session omnidiff-dual--sessions))
     omnidiff-dual--session))
 
-;;; Public & side accessors, coordinate helpers
-(defsubst omnidiff-dual--pane (session side) "Return pane on SIDE for SESSION."
-  (if (eq side 'before) (od--s session before-pane) (od--s session after-pane)))
+(defsubst omnidiff-dual--require-session ()
+  "Return active dual session in current buffer, or signal `user-error'."
+  (or (omnidiff-dual-active-session)
+      (user-error "No active OmniDiff dual session in this buffer")))
+
+(defsubst omnidiff-dual--other-side (side)
+  "Return the opposite side of SIDE (`before' <-> `after')."
+  (if (eq side 'before) 'after 'before))
+
+(defsubst omnidiff-dual--clamp (val lo hi)
+  "Clamp numeric VAL into [LO, HI]."
+  (max lo (min hi val)))
+
+(defsubst omnidiff-dual--pane (session side)
+  "Return pane on SIDE for SESSION."
+  (if (eq side 'before)
+      (omnidiff-dual--session-before-pane session)
+    (omnidiff-dual--session-after-pane session)))
+
+(defsubst omnidiff-dual--side-json (session side)
+  "Return `omnidiff-json-side' on SIDE for SESSION, or nil."
+  (when-let* ((jd (omnidiff-dual--session-json-diff session)))
+    (if (eq side 'before)
+        (omnidiff-json-diff-before jd)
+      (omnidiff-json-diff-after jd))))
+
+(defsubst omnidiff-dual--effective-layout (session)
+  "Return effective layout (`dual' or `single') for SESSION."
+  (pcase (omnidiff-dual--session-layout session)
+    ('dual 'dual)
+    ('single 'single)
+    (_ (if (>= (frame-width) omnidiff-dual-min-width) 'dual 'single))))
+
+(defsubst omnidiff-dual--link-map-active-p (session)
+  "Return non-nil when SESSION has an active, capable GUI link-map bridge."
+  (and (omnidiff-dual--session-p session)
+       (omnidiff-dual--session-show-link-map session)
+       (eq (omnidiff-dual--effective-layout session) 'dual)
+       (omnidiff-dual--link-map-capable-p)
+       (buffer-live-p (omnidiff-dual--session-bridge-buf session))))
+
 (defun omnidiff-dual--make-keymap (bindings)
-  (let ((m (make-sparse-keymap)))
-    (dolist (b bindings m) (define-key m (if (stringp (car b)) (kbd (car b)) (car b)) (cdr b)))))
+  "Build a sparse keymap from BINDINGS alist of `(KEY . COMMAND)'."
+  (let ((map (make-sparse-keymap)))
+    (dolist (binding bindings map)
+      (define-key map
+                  (if (stringp (car binding)) (kbd (car binding)) (car binding))
+                  (cdr binding)))))
+
 (defalias 'omnidiff-dual-session-p #'omnidiff-dual--session-p)
 (defalias 'omnidiff-dual-session-display-path #'omnidiff-dual--session-display-path)
 (defalias 'omnidiff-dual-session-mutated-p #'omnidiff-dual--session-mutated-p)
 (defalias 'omnidiff-dual-session-editable-after-p #'omnidiff-dual--session-editable-after-p)
-(od--def-accessors)
 
+(defun omnidiff-dual-session-before-buf (session)
+  "Return BEFORE buffer for SESSION."
+  (omnidiff-dual--pane-buf (omnidiff-dual--session-before-pane session)))
 
-(defun od--starts-ok-p (buf starts tick &optional pmax)
+(defun omnidiff-dual-session-before-path (session)
+  "Return BEFORE file path for SESSION."
+  (omnidiff-dual--pane-path (omnidiff-dual--session-before-pane session)))
+
+(defun omnidiff-dual-session-before-label (session)
+  "Return BEFORE display label for SESSION."
+  (omnidiff-dual--pane-label (omnidiff-dual--session-before-pane session)))
+
+(defun omnidiff-dual-session-after-buf (session)
+  "Return AFTER buffer for SESSION."
+  (omnidiff-dual--pane-buf (omnidiff-dual--session-after-pane session)))
+
+(defun omnidiff-dual-session-after-path (session)
+  "Return AFTER file path for SESSION."
+  (omnidiff-dual--pane-path (omnidiff-dual--session-after-pane session)))
+
+(defun omnidiff-dual-session-after-label (session)
+  "Return AFTER display label for SESSION."
+  (omnidiff-dual--pane-label (omnidiff-dual--session-after-pane session)))
+
+(defun omnidiff-dual--side-buf (session side)
+  "Return pane buffer on SIDE for SESSION."
+  (omnidiff-dual--pane-buf (omnidiff-dual--pane session side)))
+
+(defun omnidiff-dual--side-win (session side)
+  "Return pane window on SIDE for SESSION."
+  (omnidiff-dual--pane-win (omnidiff-dual--pane session side)))
+
+(defun omnidiff-dual--side-line-starts (session side)
+  "Return pane `line-starts' vector on SIDE for SESSION."
+  (omnidiff-dual--pane-line-starts (omnidiff-dual--pane session side)))
+
+(defun omnidiff-dual--side-lines-tick (session side)
+  "Return pane `lines-tick' integer on SIDE for SESSION."
+  (omnidiff-dual--pane-lines-tick (omnidiff-dual--pane session side)))
+
+(defun omnidiff-dual-pane-line-string (pane row)
+  "Return text of 0-based ROW in PANE without properties, or nil."
+  (let ((buf (omnidiff-dual--pane-buf pane))
+        (starts (omnidiff-dual--pane-line-starts pane)))
+    (when (and (buffer-live-p buf) starts (>= row 0) (< row (length starts)))
+      (with-current-buffer buf
+        (save-restriction
+          (widen)
+          (let* ((slen (length starts))
+                 (pmax (point-max))
+                 (beg (aref starts row)))
+            (when (<= beg pmax)
+              (let ((end (min pmax (if (< (1+ row) slen)
+                                       (1- (aref starts (1+ row)))
+                                     pmax))))
+                (buffer-substring-no-properties beg (max beg end))))))))))
+
+(defun omnidiff-dual--starts-ok-p (buf starts tick &optional pmax)
+  "Return non-nil when cached STARTS matches BUF's modified TICK and PMAX."
   (when (and (buffer-live-p buf) starts (> (length starts) 0))
-    (let ((et (or tick (when (and pmax (omnidiff-dual--session-p omnidiff-dual--session) omnidiff-dual--side)
-                         (let ((p (omnidiff-dual--pane omnidiff-dual--session omnidiff-dual--side)))
-                           (when (eq starts (od--p p line-starts)) (od--p p lines-tick)))))))
-      (and (integerp et) (= et (buffer-chars-modified-tick buf))
-           (<= (aref starts (1- (length starts))) (or pmax (od--ww buf (point-max))))))))
-(defun omnidiff-dual--logical-line-count (buf line-starts) "Return logical line count in BUF."
+    (let ((et (or tick
+                  (when (and pmax (omnidiff-dual--session-p omnidiff-dual--session)
+                             omnidiff-dual--side)
+                    (let ((p (omnidiff-dual--pane omnidiff-dual--session omnidiff-dual--side)))
+                      (when (eq starts (omnidiff-dual--pane-line-starts p))
+                        (omnidiff-dual--pane-lines-tick p)))))))
+      (and (integerp et)
+           (= et (buffer-chars-modified-tick buf))
+           (<= (aref starts (1- (length starts)))
+               (or pmax (with-current-buffer buf (save-restriction (widen) (point-max)))))))))
+
+(defun omnidiff-dual--logical-line-count (buf line-starts)
+  "Return logical line count in BUF using LINE-STARTS."
   (let ((n (if line-starts (length line-starts) 0)))
-    (if (or (<= n 0) (not (buffer-live-p buf))) 0
-      (od--ww buf (cond ((= (point-min) (point-max)) 0)
-                        ((and (> n 1) (= (aref line-starts (1- n)) (point-max))) (1- n)) (t n))))))
+    (if (or (<= n 0) (not (buffer-live-p buf)))
+        0
+      (with-current-buffer buf
+        (save-restriction
+          (widen)
+          (cond ((= (point-min) (point-max)) 0)
+                ((and (> n 1) (= (aref line-starts (1- n)) (point-max))) (1- n))
+                (t n)))))))
+
+(defsubst omnidiff-dual--pane-line-count (pane)
+  "Return logical line count for PANE."
+  (omnidiff-dual--logical-line-count
+   (omnidiff-dual--pane-buf pane)
+   (omnidiff-dual--pane-line-starts pane)))
+
 (defun omnidiff-dual--buffer-lines (buf line-starts)
   "Extract a vector of 0-based line strings from BUF using LINE-STARTS."
-  (od--ww buf
-    (let* ((slen (length line-starts)) (pmax (point-max))
-           (n (omnidiff-dual--logical-line-count buf line-starts)) (vec (make-vector n "")))
-      (dotimes (i n)
-        (aset vec i (buffer-substring-no-properties (aref line-starts i) (if (< (1+ i) slen) (1- (aref line-starts (1+ i))) pmax))))
-      vec)))
-(defun od--find-row (starts pos)
-  (let ((lo 0) (hi (1- (length starts))))
-    (while (< lo hi) (let ((m (/ (+ lo hi 1) 2))) (if (<= (aref starts m) pos) (setq lo m) (setq hi (1- m))))) lo))
+  (with-current-buffer buf
+    (save-restriction
+      (widen)
+      (let* ((slen (length line-starts))
+             (pmax (point-max))
+             (n (omnidiff-dual--logical-line-count buf line-starts))
+             (vec (make-vector n "")))
+        (dotimes (i n)
+          (aset vec i
+                (buffer-substring-no-properties
+                 (aref line-starts i)
+                 (if (< (1+ i) slen) (1- (aref line-starts (1+ i))) pmax))))
+        vec))))
+
 (defun omnidiff-dual--cancel-timer (session slot)
-  (od--ws session (live-timer link-map-timer)
-    (when-let* ((tm (if (eq slot 'live) live-timer link-map-timer)))
+  "Cancel and clear live or link-map timer SLOT on SESSION."
+  (if (eq slot 'live)
+      (when-let* ((tm (omnidiff-dual--session-live-timer session)))
+        (when (timerp tm) (cancel-timer tm))
+        (setf (omnidiff-dual--session-live-timer session) nil))
+    (when-let* ((tm (omnidiff-dual--session-link-map-timer session)))
       (when (timerp tm) (cancel-timer tm))
-      (if (eq slot 'live) (setf live-timer nil) (setf link-map-timer nil)))))
+      (setf (omnidiff-dual--session-link-map-timer session) nil))))
+
 (defun omnidiff-dual--point-to-row-byte-col (buf line-starts pos &optional tick)
   "Convert buffer POS in BUF to `(ROW . BYTE-COL)' (0-based)."
-  (od--ww buf
-    (let* ((pmin (point-min)) (pmax (point-max)) (p (od--clamp pos pmin pmax))
-           (ok (od--starts-ok-p buf line-starts tick pmax)) (row (if ok (od--find-row line-starts p) (1- (line-number-at-pos p t))))
-           (beg (od--clamp (if (and ok (< row (length line-starts))) (aref line-starts row) (save-excursion (goto-char p) (line-beginning-position))) pmin p)))
-      (cons row (string-bytes (buffer-substring-no-properties beg p))))))
+  (with-current-buffer buf
+    (save-restriction
+      (widen)
+      (let* ((pmin (point-min))
+             (pmax (point-max))
+             (p (omnidiff-dual--clamp pos pmin pmax))
+             (ok (omnidiff-dual--starts-ok-p buf line-starts tick pmax))
+             (row (if ok
+                      (omnidiff-linkmap-find-row line-starts p)
+                    (1- (line-number-at-pos p t))))
+             (beg (omnidiff-dual--clamp
+                   (if (and ok (< row (length line-starts)))
+                       (aref line-starts row)
+                     (save-excursion (goto-char p) (line-beginning-position)))
+                   pmin p)))
+        (cons row (string-bytes (buffer-substring-no-properties beg p)))))))
+
 (defun omnidiff-dual--row-byte-col-to-point (buf line-starts row byte-col &optional tick)
   "Convert 0-based (ROW, BYTE-COL) to a clamped buffer position in BUF."
-  (od--ww buf
-    (let* ((pmin (point-min)) (pmax (point-max))
-           (bnds (if (od--starts-ok-p buf line-starts tick pmax)
-                     (let* ((n (length line-starts)) (r (od--clamp (or row 0) 0 (1- n))) (beg (od--clamp (aref line-starts r) pmin pmax)))
-                       (cons beg (od--clamp (if (< (1+ r) n) (1- (aref line-starts (1+ r))) pmax) beg pmax)))
-                   (save-excursion (goto-char pmin) (when (and (integerp row) (> row 0)) (forward-line row))
-                                   (let ((beg (od--clamp (line-beginning-position) pmin pmax))) (cons beg (od--clamp (line-end-position) beg pmax))))))
-           (rb (car bnds)) (re (cdr bnds)))
-      (od--clamp (+ rb (omnidiff-engine-line-byte-to-char (buffer-substring-no-properties rb re) (or byte-col 0))) pmin (min pmax re)))))
+  (with-current-buffer buf
+    (save-restriction
+      (widen)
+      (let* ((pmin (point-min))
+             (pmax (point-max))
+             (bnds
+              (if (omnidiff-dual--starts-ok-p buf line-starts tick pmax)
+                  (let* ((n (length line-starts))
+                         (r (omnidiff-dual--clamp (or row 0) 0 (1- n)))
+                         (beg (omnidiff-dual--clamp (aref line-starts r) pmin pmax)))
+                    (cons beg
+                          (omnidiff-dual--clamp
+                           (if (< (1+ r) n) (1- (aref line-starts (1+ r))) pmax)
+                           beg pmax)))
+                (save-excursion
+                  (goto-char pmin)
+                  (when (and (integerp row) (> row 0)) (forward-line row))
+                  (let ((beg (omnidiff-dual--clamp (line-beginning-position) pmin pmax)))
+                    (cons beg (omnidiff-dual--clamp (line-end-position) beg pmax))))))
+             (rb (car bnds))
+             (re (cdr bnds)))
+        (omnidiff-dual--clamp
+         (+ rb (omnidiff-engine-line-byte-to-char
+                (buffer-substring-no-properties rb re) (or byte-col 0)))
+         pmin (min pmax re))))))
+
 (defun omnidiff-dual--invoke-callback (session key &optional missing-msg)
-  (let ((fn (plist-get (od--s session nav-callbacks) key)))
-    (cond ((functionp fn) (if (eql (cdr-safe (func-arity fn)) 0) (funcall fn) (funcall fn session))) (missing-msg (message "%s" missing-msg)))))
+  "Invoke callback KEY from SESSION's `:nav-callbacks', or message MISSING-MSG."
+  (let ((fn (plist-get (omnidiff-dual--session-nav-callbacks session) key)))
+    (cond ((functionp fn)
+           (if (eql (cdr-safe (func-arity fn)) 0)
+               (funcall fn)
+             (funcall fn session)))
+          (missing-msg (message "%s" missing-msg)))))
 
 (defun omnidiff-dual--review-action-p (session key)
   "Return non-nil when SESSION can run the read-only review action KEY."
-  (and session (not (od--s session editing-p))
-       (functionp (plist-get (od--s session nav-callbacks) key))))
+  (and session
+       (not (omnidiff-dual--session-editing-p session))
+       (functionp (plist-get (omnidiff-dual--session-nav-callbacks session) key))))
+
 (defun omnidiff-dual--review-action (key label)
-  (let ((s (od--req)))
+  "Run read-only review callback KEY in current session, or error with LABEL."
+  (let ((s (omnidiff-dual--require-session)))
     (unless (omnidiff-dual--review-action-p s key)
       (user-error "%s is unavailable in this view" label))
     (omnidiff-dual--invoke-callback s key)))
 
-;;; Fringe, faces & overlays
-(defconst od--op-meta
-  (mapcar (lambda (x) (let ((n (symbol-name (car x))))
-                        (list (car x) (intern (concat "omnidiff-dual-gutter-" n)) (intern (concat ":gutter-" n))
-                              (intern (concat "omnidiff-dual-bar-" n)) (intern (format ":link-%s-bg" n)) (nth 1 x)
-                              (intern (format ":link-%s-border" n)) (nth 2 x))))
-          '((insert "#e0f6e0" "#5cb85c") (delete "#ffe8e8" "#d9534f") (update "#fff3d0" "#d4a72c") (move "#eceef2" "#8c959f"))))
-(defun omnidiff-dual--fringe-bitmap (op) "Return left-fringe bitmap symbol for diff operation OP." (or (nth 3 (assq op od--op-meta)) 'omnidiff-dual-bar))
-(defconst od--fringe-table
-  (cl-flet ((mk (side pfx) (cons (propertize " " 'display (list side (intern pfx) 'omnidiff-dual-gutter-update))
-                                 (mapcar (lambda (m) (cons (car m) (propertize " " 'display (list side (intern (format "%s-%s" pfx (car m))) (nth 1 m))))) od--op-meta))))
-    (cons (mk 'left-fringe "omnidiff-dual-bar") (mk 'right-fringe "omnidiff-dual-rbar"))))
-(defun od--ov (buf beg end kind prio &rest props)
-  (let ((ov (make-overlay beg end buf)))
-    (overlay-put ov 'priority prio) (overlay-put ov 'omnidiff-dual-ov t) (overlay-put ov 'omnidiff-dual-kind kind)
-    (while props (overlay-put ov (pop props) (pop props))) ov))
-(defun od--clear-ovs (buf &optional kind)
-  (when (buffer-live-p buf)
-    (od--ww buf (dolist (ov (overlays-in (point-min) (point-max)))
-                  (when (and (overlay-get ov 'omnidiff-dual-ov)
-                             (or (null kind) (if (listp kind) (memq (overlay-get ov 'omnidiff-dual-kind) kind) (eq (overlay-get ov 'omnidiff-dual-kind) kind))))
-                    (delete-overlay ov))))))
-(defun omnidiff-dual--clear-focus-overlays (session)
-  (od--ws session (active-ovs cross-ovs sync-cache)
-    (dolist (ov (append active-ovs cross-ovs)) (when (overlayp ov) (delete-overlay ov))) (setf active-ovs nil cross-ovs nil sync-cache nil)))
-(defun omnidiff-dual--apply-side-overlays (session side &optional skip-clear)
-  (od--wp (omnidiff-dual--pane session side) (buf (starts line-starts))
-    (when (buffer-live-p buf)
-      (unless skip-clear (od--clear-ovs buf '(token fringe)))
-      (when (and omnidiff-dual-show-fringe (display-graphic-p) (fboundp 'define-fringe-bitmap)
-                 (or (not omnidiff-dual--fringe-bitmap-defined) (and (fboundp 'fringe-bitmap-p) (not (fringe-bitmap-p 'omnidiff-dual-rbar-move)))))
-        (ignore-errors
-          (dolist (sp '(("" [#b11100000] [#b00000111]) ("-insert" [#b11100000] [#b00000111])
-                        ("-delete" [#b11100000 #b11100000 #b11100000 0 0] [#b00000111 #b00000111 #b00000111 0 0])
-                        ("-update" [#b10100000] [#b00000101]) ("-move" [#b01000000 0] [#b00000010 0])))
-            (define-fringe-bitmap (intern (concat "omnidiff-dual-bar" (car sp))) (nth 1 sp) nil 8 '(top t))
-            (define-fringe-bitmap (intern (concat "omnidiff-dual-rbar" (car sp))) (nth 2 sp) nil 8 '(top t)))
-          (setq omnidiff-dual--fringe-bitmap-defined t)))
-      (let* ((js (od--sjson session side)) (nr (if starts (length starts) 0))
-             (rops (when (and omnidiff-dual-show-fringe (display-graphic-p) omnidiff-dual--fringe-bitmap-defined (> nr 0)) (make-vector nr nil))))
-        (dolist (h (and js (od--js js hunks)))
-          (let* ((op (od--h h operation)) (rng (od--h h range)) (face (omnidiff-theme-dual-token-face op))
-                 (help (format "%s · i: inspect · RET: counterpart" op)))
-            (dolist (reg (omnidiff-engine-range-to-buffer-regions rng starts buf))
-              (when (< (car reg) (cdr reg))
-                (od--ov buf (car reg) (cdr reg) 'token (if (eq op 'move) 9 10)
-                        'face face 'omnidiff-dual-hunk h 'evaporate t 'help-echo help)))
-            (when-let* ((_ rops) (lr (omnidiff-engine-range-last-row rng nr)) (prio (omnidiff-theme-op-priority op)))
-              (cl-loop for r from (od--r rng start-row) to lr for c = (aref rops r) when (or (null c) (> prio (omnidiff-theme-op-priority c))) do (aset rops r op)))))
-        (when rops
-          (let ((e (if (and (eq side 'after) (od--lm-active-p session) (memq omnidiff-dual-link-map-line-numbers '(outer none))) (cdr od--fringe-table) (car od--fringe-table))))
-            (dotimes (r nr) (when-let* ((op (aref rops r)) (pos (aref starts r))) (od--ov buf pos pos 'fringe 5 'before-string (or (cdr (assq op (cdr e))) (car e)))))))))))
+(defun omnidiff-dual--fringe-bitmap (op)
+  "Return left-fringe bitmap symbol for diff operation OP."
+  (or (nth 3 (assq op omnidiff-linkmap--op-meta)) 'omnidiff-dual-bar))
 
-;;; Folding unchanged line runs
+(defconst omnidiff-dual--fringe-table
+  (cl-flet ((mk (side pfx)
+              (cons (propertize " " 'display (list side (intern pfx) 'omnidiff-dual-gutter-update))
+                    (mapcar (lambda (m)
+                              (cons (car m)
+                                    (propertize " " 'display
+                                                (list side
+                                                      (intern (format "%s-%s" pfx (car m)))
+                                                      (nth 1 m)))))
+                            omnidiff-linkmap--op-meta))))
+    (cons (mk 'left-fringe "omnidiff-dual-bar")
+          (mk 'right-fringe "omnidiff-dual-rbar")))
+  "Cached left and right fringe indicator strings per diff operation.")
+
+(defconst omnidiff-dual--hunk-help-alist
+  (mapcar (lambda (op)
+            (cons op (format "%s · i: inspect · RET: counterpart" op)))
+          '(insert delete update move))
+  "Default tooltip text for semantic token overlays.")
+
+(defun omnidiff-dual--make-overlay (buf beg end kind prio &rest props)
+  "Create a tracked Dual overlay in BUF over [BEG, END) of KIND and PRIO."
+  (let ((ov (make-overlay beg end buf)))
+    (overlay-put ov 'priority prio)
+    (overlay-put ov 'omnidiff-dual-ov t)
+    (overlay-put ov 'omnidiff-dual-kind kind)
+    (while props
+      (overlay-put ov (pop props) (pop props)))
+    ov))
+
+(defun omnidiff-dual--clear-overlays (buf &optional kind)
+  "Delete tracked Dual overlays in BUF matching KIND (or all if KIND is nil)."
+  (when (buffer-live-p buf)
+    (with-current-buffer buf
+      (save-restriction
+        (widen)
+        (dolist (ov (overlays-in (point-min) (point-max)))
+          (when (and (overlay-get ov 'omnidiff-dual-ov)
+                     (or (null kind)
+                         (if (listp kind)
+                             (memq (overlay-get ov 'omnidiff-dual-kind) kind)
+                           (eq (overlay-get ov 'omnidiff-dual-kind) kind))))
+            (delete-overlay ov)))))))
+
+(defun omnidiff-dual--clear-focus-overlays (session)
+  "Delete active and counterpart focus overlays and clear sync cache on SESSION."
+  (let ((focus (omnidiff-dual--session-focus session)))
+    (dolist (ov (append (omnidiff-dual--focus-active-ovs focus)
+                        (omnidiff-dual--focus-cross-ovs focus)))
+      (when (overlayp ov) (delete-overlay ov)))
+    (setf (omnidiff-dual--focus-active-ovs focus) nil
+          (omnidiff-dual--focus-cross-ovs focus) nil
+          (omnidiff-dual--focus-sync-cache focus) nil)))
+
+(defun omnidiff-dual--ensure-fringe-bitmaps ()
+  "Register left and right fringe bitmaps for diff operations once in GUI."
+  (when (and omnidiff-dual-show-fringe
+             (display-graphic-p)
+             (fboundp 'define-fringe-bitmap)
+             (or (not omnidiff-dual--fringe-bitmap-defined)
+                 (and (fboundp 'fringe-bitmap-p)
+                      (not (fringe-bitmap-p 'omnidiff-dual-rbar-move)))))
+    (ignore-errors
+      (dolist (sp '(("" [#b11100000] [#b00000111])
+                    ("-insert" [#b11100000] [#b00000111])
+                    ("-delete" [#b11100000 #b11100000 #b11100000 0 0]
+                     [#b00000111 #b00000111 #b00000111 0 0])
+                    ("-update" [#b10100000] [#b00000101])
+                    ("-move" [#b01000000 0] [#b00000010 0])))
+        (define-fringe-bitmap (intern (concat "omnidiff-dual-bar" (car sp)))
+                              (nth 1 sp) nil 8 '(top t))
+        (define-fringe-bitmap (intern (concat "omnidiff-dual-rbar" (car sp)))
+                              (nth 2 sp) nil 8 '(top t)))
+      (setq omnidiff-dual--fringe-bitmap-defined t))))
+
+(defun omnidiff-dual--paint-hunk-tokens (buf starts nr pmin pmax mb h rops)
+  "Apply token overlays in BUF for hunk H and record row priorities in ROPS."
+  (let* ((op (omnidiff-json-hunk-operation h))
+         (rng (omnidiff-json-hunk-range h))
+         (lr (omnidiff-engine-range-last-row rng nr)))
+    (when lr
+      (let* ((sr (omnidiff-json-range-start-row rng))
+             (sc (omnidiff-json-range-start-col rng))
+             (er (omnidiff-json-range-end-row rng))
+             (ec (omnidiff-json-range-end-col rng))
+             (face (omnidiff-theme-dual-token-face op))
+             (prio (if (eq op 'move) 9 10))
+             (help (or (cdr (assq op omnidiff-dual--hunk-help-alist))
+                       (format "%s · i: inspect · RET: counterpart" op)))
+             (last-row -1)
+             last-line)
+        (cl-loop for r from sr to lr
+                 for rb = (aref starts r)
+                 for re = (if (< (1+ r) nr) (1- (aref starts (1+ r))) pmax)
+                 for b = (max pmin rb)
+                 for e = (min pmax re)
+                 when (and (<= rb pmax) (<= rb re) (< b e)) do
+                 (let (c0 c1)
+                   (if (and mb (= (- e b) (- (position-bytes e) (position-bytes b))))
+                       (let ((len (- e b)))
+                         (setq c0 (if (= r sr) (min len (max 0 sc)) 0)
+                               c1 (if (< r er)
+                                      (let ((p e))
+                                        (while (and (> p b)
+                                                    (let ((ch (char-before p)))
+                                                      (or (eq ch ?\s) (<= ?\t ch ?\r))))
+                                          (setq p (1- p)))
+                                        (- p b))
+                                    (min len (max 0 ec)))))
+                     (let ((line (if (= r last-row)
+                                     last-line
+                                   (setq last-row r
+                                         last-line (buffer-substring-no-properties b e)))))
+                       (setq c0 (omnidiff-engine-line-byte-to-char line (if (= r sr) sc 0))
+                             c1 (omnidiff-engine-line-byte-to-char
+                                 line (if (< r er)
+                                          (omnidiff-engine-paint-row-byte-len line)
+                                        ec)))))
+                   (when (< c0 c1)
+                     (omnidiff-dual--make-overlay
+                      buf (+ b c0) (+ b c1) 'token prio
+                      'face face 'omnidiff-dual-hunk h 'evaporate t 'help-echo help))))
+        (when-let* ((_ rops)
+                    (op-prio (omnidiff-theme-op-priority op)))
+          (cl-loop for r from sr to lr
+                   for cur = (aref rops r)
+                   when (or (null cur) (> op-prio (omnidiff-theme-op-priority cur)))
+                   do (aset rops r op)))))))
+
+(defun omnidiff-dual--apply-fringe-overlays (session side buf starts nr rops)
+  "Install left or right fringe bar overlays in BUF from row ops ROPS."
+  (when rops
+    (let ((entry (if (and (eq side 'after)
+                          (omnidiff-dual--link-map-active-p session)
+                          (memq omnidiff-dual-link-map-line-numbers '(outer none)))
+                     (cdr omnidiff-dual--fringe-table)
+                   (car omnidiff-dual--fringe-table))))
+      (dotimes (r nr)
+        (when-let* ((op (aref rops r))
+                    (pos (aref starts r)))
+          (omnidiff-dual--make-overlay
+           buf pos pos 'fringe 5
+           'before-string (or (cdr (assq op (cdr entry))) (car entry))))))))
+
+(defun omnidiff-dual--apply-side-overlays (session side &optional skip-clear)
+  "Apply semantic token and fringe overlays on SIDE for SESSION."
+  (let* ((pane (omnidiff-dual--pane session side))
+         (buf (omnidiff-dual--pane-buf pane))
+         (starts (omnidiff-dual--pane-line-starts pane)))
+    (when (buffer-live-p buf)
+      (unless skip-clear (omnidiff-dual--clear-overlays buf '(token fringe)))
+      (omnidiff-dual--ensure-fringe-bitmaps)
+      (let* ((js (omnidiff-dual--side-json session side))
+             (nr (if starts (length starts) 0))
+             (hunks (and js (omnidiff-json-side-hunks js)))
+             (rops (when (and omnidiff-dual-show-fringe
+                              (display-graphic-p)
+                              omnidiff-dual--fringe-bitmap-defined
+                              (> nr 0))
+                     (make-vector nr nil))))
+        (when (and hunks (> nr 0))
+          (with-current-buffer buf
+            (save-restriction
+              (widen)
+              (let ((pmin (point-min))
+                    (pmax (point-max))
+                    (mb enable-multibyte-characters))
+                (dolist (h hunks)
+                  (omnidiff-dual--paint-hunk-tokens
+                   buf starts nr pmin pmax mb h rops))))))
+        (omnidiff-dual--apply-fringe-overlays session side buf starts nr rops)))))
+
 (defun omnidiff-dual--fold-overlay-at (pos)
   "Return the fold overlay covering POS in the current buffer, or nil."
-  (cl-flet ((fp (ov) (and (overlay-get ov 'omnidiff-dual-ov) (eq (overlay-get ov 'omnidiff-dual-kind) 'fold))))
-    (or (cl-find-if #'fp (overlays-at pos))
-        (when (> pos (point-min)) (cl-find-if (lambda (ov) (and (fp ov) (= (overlay-end ov) pos))) (overlays-at (1- pos)))))))
-(defun od--del-fold (ov)
-  (when (overlayp ov)
-    (let ((buf (overlay-buffer ov)) (nl (overlay-get ov 'omnidiff-dual-fold-nl-ov)))
-      (when (overlayp nl) (delete-overlay nl)) (delete-overlay ov)
-      (when (buffer-live-p buf) (with-current-buffer buf (when-let* ((s (omnidiff-dual-active-session))) (cl-incf (od--s s fold-rev)) (omnidiff-dual--schedule-link-map-update s 0)))))))
-(defun omnidiff-dual--mouse-expand-fold (event) "Expand fold banner clicked by EVENT."
-  (interactive "e")
-  (let* ((st (event-start event)) (w (posn-window st)) (pos (posn-point st)))
-    (when (and (window-live-p w) (integerp pos))
-      (select-window w) (with-current-buffer (window-buffer w) (goto-char pos) (when (od--expand pos) (message "Expanded fold"))))))
-(defconst od--fold-map (omnidiff-dual--make-keymap '(([mouse-1] . omnidiff-dual--mouse-expand-fold))))
-(defun omnidiff-dual--apply-folds (session &optional skip-clear)
-  (dolist (side '(before after))
-    (od--wp (omnidiff-dual--pane session side) (buf (starts line-starts) (tick lines-tick))
-      (when (buffer-live-p buf)
-        (unless skip-clear (od--clear-ovs buf '(fold fold-nl)))
-        (with-current-buffer buf
-          (if (not (od--s session fold-unchanged)) (when (listp buffer-invisibility-spec) (remove-from-invisibility-spec 'omnidiff-dual-fold))
-            (when-let* ((_ (od--starts-ok-p buf starts tick)) (n (omnidiff-dual--logical-line-count buf starts)) (js (od--sjson session side)))
-              (let* ((hunks (od--js js hunks)) (other (od--other side)) (align (od--s session alignment))
-                     (ohunks (when-let* ((oj (od--sjson session other))) (od--js oj hunks))) (ctx omnidiff-dual-context-lines)
-                     (vis (when (and (> n 2) (or hunks ohunks))
-                            (let ((v (make-vector n nil)) any)
-                              (cl-flet ((mark (r0 r1) (setq any t) (cl-loop for i from (max 0 (- r0 ctx)) to (min (1- n) (+ r1 ctx)) do (aset v i t))))
-                                (dolist (h hunks) (when-let* ((r (od--h h range)) (lr (omnidiff-engine-range-last-row r n))) (mark (od--r r start-row) lr)))
-                                (when (and align ohunks)
-                                  (let ((on (max 1 (od--plc (omnidiff-dual--pane session other)))))
-                                    (dolist (h ohunks)
-                                      (when-let* ((r (od--h h range)) (lr (omnidiff-engine-range-last-row r on)))
-                                        (let ((m0 (omnidiff-engine-map-row align other (od--r r start-row))) (m1 (omnidiff-engine-map-row align other lr)))
-                                          (mark (min m0 m1) (max m0 m1))))))))
-                              (when any v)))))
-                (when vis
-                  (when (listp buffer-invisibility-spec) (add-to-invisibility-spec 'omnidiff-dual-fold))
-                  (save-restriction (widen)
-                    (let ((row 0) (slen (length starts)) (pmax (point-max)) (cur hunks))
-                      (while (< row n)
-                        (if (aref vis row) (setq row (1+ row))
-                          (let ((r0 row))
-                            (while (and (< row n) (not (aref vis row))) (setq row (1+ row)))
-                            (let* ((r1 (1- row)) (cnt (1+ (- r1 r0))))
-                              (when (>= cnt 2)
-                                (while (and cur (<= (od--r (od--h (car cur) range) start-row) r1)) (setq cur (cdr cur)))
-                                (let* ((decl (cl-loop for h in cur while (<= (od--r (od--h h range) start-row) (+ r1 ctx 1))
-                                                      for ref = (od--h h reference-line) when (and (integerp ref) (>= ref 0) (<= ref r1) (< ref n))
-                                                      for txt = (string-trim (buffer-substring-no-properties (aref starts ref) (if (< (1+ ref) slen) (1- (aref starts (1+ ref))) pmax)))
-                                                      unless (string-empty-p txt) return (if (> (length txt) 64) (concat (substring txt 0 61) "...") txt)))
-                                       (beg (aref starts r0)) (end (if (< (1+ r1) slen) (aref starts (1+ r1)) pmax))
-                                       (fend (if (and (> end beg) (eq (char-before end) ?\n)) (1- end) end))
-                                       (ov (od--ov buf beg fend 'fold 40 'invisible 'omnidiff-dual-fold 'isearch-open-invisible #'od--del-fold
-                                                   'before-string (propertize (format "  ··· %d unchanged lines ···%s" cnt (if decl (format "  @ %s" decl) ""))
-                                                                              'face 'omnidiff-dual-fold-banner 'mouse-face 'highlight
-                                                                              'help-echo "Click or press RET to expand unchanged lines" 'keymap od--fold-map))))
-                                  (when (< fend end) (overlay-put ov 'omnidiff-dual-fold-nl-ov (od--ov buf fend end 'fold-nl 40 'face 'omnidiff-dual-fold-banner))))))))))))))))))))
+  (cl-flet ((fold-p (ov)
+              (and (overlay-get ov 'omnidiff-dual-ov)
+                   (eq (overlay-get ov 'omnidiff-dual-kind) 'fold))))
+    (or (cl-find-if #'fold-p (overlays-at pos))
+        (when (> pos (point-min))
+          (cl-find-if (lambda (ov) (and (fold-p ov) (= (overlay-end ov) pos)))
+                      (overlays-at (1- pos)))))))
 
-;;; Header-line minimap & status chrome
+(defun omnidiff-dual--delete-fold-overlay (ov)
+  "Delete fold overlay OV and its paired newline banner overlay."
+  (when (overlayp ov)
+    (let ((buf (overlay-buffer ov))
+          (nl (overlay-get ov 'omnidiff-dual-fold-nl-ov)))
+      (when (overlayp nl) (delete-overlay nl))
+      (delete-overlay ov)
+      (when (buffer-live-p buf)
+        (with-current-buffer buf
+          (when-let* ((s (omnidiff-dual-active-session)))
+            (cl-incf (omnidiff-dual--session-fold-rev s))
+            (omnidiff-dual--schedule-link-map-update s 0)))))))
+
+(defun omnidiff-dual--expand-fold-at (pos)
+  "Expand any fold overlay covering POS in the current buffer."
+  (when-let* ((ov (omnidiff-dual--fold-overlay-at pos)))
+    (omnidiff-dual--delete-fold-overlay ov)
+    t))
+
+(defun omnidiff-dual--mouse-expand-fold (event)
+  "Expand fold banner clicked by EVENT."
+  (interactive "e")
+  (let* ((st (event-start event))
+         (w (posn-window st))
+         (pos (posn-point st)))
+    (when (and (window-live-p w) (integerp pos))
+      (select-window w)
+      (with-current-buffer (window-buffer w)
+        (goto-char pos)
+        (when (omnidiff-dual--expand-fold-at pos)
+          (message "Expanded fold"))))))
+
+(defconst omnidiff-dual--fold-map
+  (omnidiff-dual--make-keymap '(([mouse-1] . omnidiff-dual--mouse-expand-fold)))
+  "Keymap making fold banners clickable to expand.")
+
+(defun omnidiff-dual--compute-visible-rows (session side hunks n)
+  "Return visibility boolean vector of length N for SIDE, or nil if no changes."
+  (let* ((other (omnidiff-dual--other-side side))
+         (align (omnidiff-dual--session-alignment session))
+         (ohunks (when-let* ((oj (omnidiff-dual--side-json session other)))
+                   (omnidiff-json-side-hunks oj)))
+         (ctx omnidiff-dual-context-lines))
+    (when (and (> n 2) (or hunks ohunks))
+      (let ((vis (make-vector n nil))
+            any)
+        (cl-flet ((mark (r0 r1)
+                    (setq any t)
+                    (cl-loop for i from (max 0 (- r0 ctx)) to (min (1- n) (+ r1 ctx))
+                             do (aset vis i t))))
+          (dolist (h hunks)
+            (when-let* ((r (omnidiff-json-hunk-range h))
+                        (lr (omnidiff-engine-range-last-row r n)))
+              (mark (omnidiff-json-range-start-row r) lr)))
+          (when (and align ohunks)
+            (let ((on (max 1 (omnidiff-dual--pane-line-count
+                              (omnidiff-dual--pane session other)))))
+              (dolist (h ohunks)
+                (when-let* ((r (omnidiff-json-hunk-range h))
+                            (lr (omnidiff-engine-range-last-row r on)))
+                  (let ((m0 (omnidiff-engine-map-row
+                             align other (omnidiff-json-range-start-row r)))
+                        (m1 (omnidiff-engine-map-row align other lr)))
+                    (mark (min m0 m1) (max m0 m1))))))))
+        (when any vis)))))
+
+(defun omnidiff-dual--fold-breadcrumb (hunks r1 ctx n starts slen pmax)
+  "Find enclosing scope declaration string for folded run ending at R1."
+  (cl-loop for h in hunks
+           while (<= (omnidiff-json-range-start-row (omnidiff-json-hunk-range h))
+                     (+ r1 ctx 1))
+           for ref = (omnidiff-json-hunk-reference-line h)
+           when (and (integerp ref) (>= ref 0) (<= ref r1) (< ref n))
+           for txt = (string-trim
+                      (buffer-substring-no-properties
+                       (aref starts ref)
+                       (if (< (1+ ref) slen) (1- (aref starts (1+ ref))) pmax)))
+           unless (string-empty-p txt)
+           return (if (> (length txt) 64) (concat (substring txt 0 61) "...") txt)))
+
+(defun omnidiff-dual--install-fold-run (buf starts slen pmax r0 r1 decl)
+  "Create fold and trailing-newline banner overlays in BUF for rows R0..R1."
+  (let* ((cnt (1+ (- r1 r0)))
+         (beg (aref starts r0))
+         (end (if (< (1+ r1) slen) (aref starts (1+ r1)) pmax))
+         (fend (if (and (> end beg) (eq (char-before end) ?\n)) (1- end) end))
+         (banner (propertize
+                  (format "  ··· %d unchanged lines ···%s"
+                          cnt (if decl (format "  @ %s" decl) ""))
+                  'face 'omnidiff-dual-fold-banner
+                  'mouse-face 'highlight
+                  'help-echo "Click or press RET to expand unchanged lines"
+                  'keymap omnidiff-dual--fold-map))
+         (ov (omnidiff-dual--make-overlay
+              buf beg fend 'fold 40
+              'invisible 'omnidiff-dual-fold
+              'isearch-open-invisible #'omnidiff-dual--delete-fold-overlay
+              'before-string banner)))
+    (when (< fend end)
+      (overlay-put ov 'omnidiff-dual-fold-nl-ov
+                   (omnidiff-dual--make-overlay
+                    buf fend end 'fold-nl 40 'face 'omnidiff-dual-fold-banner)))))
+
+(defun omnidiff-dual--apply-side-folds (session side &optional skip-clear)
+  "Apply or clear unchanged-run fold overlays on SIDE for SESSION."
+  (let* ((pane (omnidiff-dual--pane session side))
+         (buf (omnidiff-dual--pane-buf pane))
+         (starts (omnidiff-dual--pane-line-starts pane))
+         (tick (omnidiff-dual--pane-lines-tick pane)))
+    (when (buffer-live-p buf)
+      (unless skip-clear (omnidiff-dual--clear-overlays buf '(fold fold-nl)))
+      (with-current-buffer buf
+        (if (not (omnidiff-dual--session-fold-unchanged session))
+            (when (listp buffer-invisibility-spec)
+              (remove-from-invisibility-spec 'omnidiff-dual-fold))
+          (when-let* ((_ (omnidiff-dual--starts-ok-p buf starts tick))
+                      (n (omnidiff-dual--logical-line-count buf starts))
+                      (js (omnidiff-dual--side-json session side)))
+            (let* ((hunks (omnidiff-json-side-hunks js))
+                   (vis (omnidiff-dual--compute-visible-rows session side hunks n)))
+              (when vis
+                (when (listp buffer-invisibility-spec)
+                  (add-to-invisibility-spec 'omnidiff-dual-fold))
+                (save-restriction
+                  (widen)
+                  (let ((row 0)
+                        (slen (length starts))
+                        (pmax (point-max))
+                        (ctx omnidiff-dual-context-lines)
+                        (cur hunks))
+                    (while (< row n)
+                      (if (aref vis row)
+                          (setq row (1+ row))
+                        (let ((r0 row))
+                          (while (and (< row n) (not (aref vis row)))
+                            (setq row (1+ row)))
+                          (let ((r1 (1- row)))
+                            (when (>= (1+ (- r1 r0)) 2)
+                              (while (and cur
+                                          (<= (omnidiff-json-range-start-row
+                                               (omnidiff-json-hunk-range (car cur)))
+                                              r1))
+                                (setq cur (cdr cur)))
+                              (omnidiff-dual--install-fold-run
+                               buf starts slen pmax r0 r1
+                               (omnidiff-dual--fold-breadcrumb
+                                cur r1 ctx n starts slen pmax)))))))))))))))))
+
+(defun omnidiff-dual--apply-folds (session &optional skip-clear)
+  "Apply unchanged-run folds across both panes of SESSION."
+  (dolist (side '(before after))
+    (omnidiff-dual--apply-side-folds session side skip-clear)))
+
 (defun omnidiff-dual--minimap-click (event)
   "Jump proportionally within the pane when clicking the header-line minimap."
   (interactive "e")
-  (let* ((st (event-start event)) (win (posn-window st)) (buf (and (window-live-p win) (window-buffer win))))
+  (let* ((st (event-start event))
+         (win (posn-window st))
+         (buf (and (window-live-p win) (window-buffer win))))
     (when (buffer-live-p buf)
       (select-window win)
       (with-current-buffer buf
-        (when-let* ((s (omnidiff-dual-active-session)) (side omnidiff-dual--side))
-          (od--wp (omnidiff-dual--pane s side) ((starts line-starts) (tick lines-tick))
-            (let* ((tot (max 1 (omnidiff-dual--logical-line-count buf starts)))
-                   (xy (posn-object-x-y st)) (wh (posn-object-width-height st)) (ps (posn-string st))
-                   (frac (cond ((and (consp xy) (consp wh) (numberp (car xy)) (numberp (car wh)) (> (car wh) 0)) (/ (float (car xy)) (float (car wh))))
-                               ((and (consp ps) (integerp (cdr ps)) (stringp (car ps)) (> (length (car ps)) 0)) (/ (float (cdr ps)) (float (length (car ps))))) (t 0.5)))
-                   (pos (omnidiff-dual--row-byte-col-to-point buf starts (od--clamp (round (* (od--clamp frac 0.0 1.0) (1- tot))) 0 (1- tot)) 0 tick)))
-              (setf (od--s s active-side) side) (od--expand pos) (goto-char pos) (ignore-errors (recenter)) (omnidiff-dual--sync-focus-and-counterpart s nil t))))))))
+        (when-let* ((s (omnidiff-dual-active-session))
+                    (side omnidiff-dual--side))
+          (let* ((pane (omnidiff-dual--pane s side))
+                 (starts (omnidiff-dual--pane-line-starts pane))
+                 (tick (omnidiff-dual--pane-lines-tick pane))
+                 (tot (max 1 (omnidiff-dual--logical-line-count buf starts)))
+                 (xy (posn-object-x-y st))
+                 (wh (posn-object-width-height st))
+                 (ps (posn-string st))
+                 (frac (cond
+                        ((and (consp xy) (consp wh) (numberp (car xy))
+                              (numberp (car wh)) (> (car wh) 0))
+                         (/ (float (car xy)) (float (car wh))))
+                        ((and (consp ps) (integerp (cdr ps)) (stringp (car ps))
+                              (> (length (car ps)) 0))
+                         (/ (float (cdr ps)) (float (length (car ps)))))
+                        (t 0.5)))
+                 (target-row (omnidiff-dual--clamp
+                              (round (* (omnidiff-dual--clamp frac 0.0 1.0) (1- tot)))
+                              0 (1- tot)))
+                 (pos (omnidiff-dual--row-byte-col-to-point buf starts target-row 0 tick)))
+            (setf (omnidiff-dual--session-active-side s) side)
+            (omnidiff-dual--expand-fold-at pos)
+            (goto-char pos)
+            (ignore-errors (recenter))
+            (omnidiff-dual--sync-focus-and-counterpart s nil t)))))))
+
 (defconst omnidiff-dual--minimap-map
-  (omnidiff-dual--make-keymap '(([header-line mouse-1] . omnidiff-dual--minimap-click) ([mouse-1] . omnidiff-dual--minimap-click)))
+  (omnidiff-dual--make-keymap
+   '(([header-line mouse-1] . omnidiff-dual--minimap-click)
+     ([mouse-1] . omnidiff-dual--minimap-click)))
   "Keymap making the dual header-line minimap clickable to scrub/jump.")
+
+(defun omnidiff-dual--build-minimap-cache (bh ah tot rev)
+  "Build cached GUI SVG rect markup and TTY bucket vector for BH and AH."
+  (let ((colors (omnidiff-theme-semantic-colors))
+        (gb (make-vector 50 nil))
+        (tb (make-vector 16 nil))
+        (all-hunks (append bh ah))
+        rects)
+    (dolist (vec (list gb tb))
+      (let ((nb (length vec)))
+        (dolist (h all-hunks)
+          (let* ((op (omnidiff-json-hunk-operation h))
+                 (prio (omnidiff-theme-op-priority op))
+                 (rng (omnidiff-json-hunk-range h))
+                 (sr (omnidiff-json-range-start-row rng))
+                 (lr (or (omnidiff-engine-range-last-row rng tot) sr))
+                 (b0 (omnidiff-dual--clamp (/ (* sr nb) tot) 0 (1- nb)))
+                 (b1 (omnidiff-dual--clamp (/ (* lr nb) tot) b0 (1- nb))))
+            (cl-loop for bi from b0 to b1
+                     for cell = (aref vec bi) do
+                     (aset vec bi
+                           (if (null cell)
+                               (cons op 1)
+                             (cons (if (> prio (omnidiff-theme-op-priority (car cell)))
+                                       op
+                                     (car cell))
+                                   (1+ (cdr cell))))))))))
+    (dotimes (i 50)
+      (when-let* ((cell (aref gb i))
+                  (fill (plist-get colors (or (nth 2 (assq (car cell) omnidiff-linkmap--op-meta))
+                                              :accent))))
+        (push (format "<rect x=\"%d\" y=\"1.5\" width=\"2\" height=\"7\" rx=\"0.5\" fill=\"%s\"/>"
+                      (+ 2 (* i 2)) fill)
+              rects)))
+    (list :rev rev :total tot :b-hunks bh :a-hunks ah :colors colors
+          :gui-rects (apply #'concat (nreverse rects))
+          :tty-buckets tb :last-gui-p nil :last-cursor-bucket nil :rendered nil)))
+
+(defun omnidiff-dual--minimap-cursor-row (session)
+  "Return active 0-based cursor row for SESSION's minimap indicator."
+  (let* ((active-side (omnidiff-dual--session-active-side session))
+         (pane (omnidiff-dual--pane session active-side))
+         (buf (omnidiff-dual--pane-buf pane)))
+    (if (not (buffer-live-p buf))
+        0
+      (let* ((pt (with-current-buffer buf (point)))
+             (focus (omnidiff-dual--session-focus session))
+             (sc (omnidiff-dual--focus-sync-cache focus))
+             (lcs (omnidiff-dual--focus-last-cursor-state focus))
+             (cr (and sc (plist-get sc :row))))
+        (if (and (integerp cr) (eq (car-safe lcs) active-side) (eql (cdr-safe lcs) pt))
+            cr
+          (car (omnidiff-dual--point-to-row-byte-col
+                buf (omnidiff-dual--pane-line-starts pane)
+                pt (omnidiff-dual--pane-lines-tick pane))))))))
+
+(defun omnidiff-dual--format-minimap-tty (tty-buckets bkt)
+  "Render 16-cell TTY minimap string from TTY-BUCKETS with cursor at BKT."
+  (apply #'concat
+         (cl-loop for i below 16
+                  for cell = (aref tty-buckets i)
+                  for bf = (if cell
+                               (or (nth 1 (assq (car cell) omnidiff-linkmap--op-meta))
+                                   'omnidiff-dual-gutter-update)
+                             'omnidiff-dual-header-meta)
+                  collect (propertize
+                           (cond ((null cell) "·")
+                                 ((>= (cdr cell) 2) "█")
+                                 (t "▄"))
+                           'face (if (= i bkt) (list :inherit bf :underline t) bf)))))
+
 (defun omnidiff-dual--render-minimap (session)
   "Render cached SVG or TTY change-distribution minimap string for SESSION."
-  (od--ws session (show-minimap json-diff before-pane after-pane minimap-cache active-side last-cursor-state sync-cache)
-    (when show-minimap
-      (let* ((bh (and json-diff (od--js (od--jd json-diff before) hunks))) (ah (and json-diff (od--js (od--jd json-diff after) hunks)))
-             (tot (max 1 (od--plc before-pane) (od--plc after-pane))) (rev (omnidiff-theme-revision))
-             (cache (if (and minimap-cache (eql (plist-get minimap-cache :rev) rev) (eql (plist-get minimap-cache :total) tot)
-                             (eq (plist-get minimap-cache :b-hunks) bh) (eq (plist-get minimap-cache :a-hunks) ah))
-                        minimap-cache
-                      (let ((colors (omnidiff-theme-semantic-colors)) (gb (make-vector 50 nil)) (tb (make-vector 16 nil)) rects)
-                        (dolist (vec (list gb tb))
-                          (let ((nb (length vec)))
-                            (dolist (h (append bh ah))
-                              (let* ((op (od--h h operation)) (prio (omnidiff-theme-op-priority op)) (rng (od--h h range))
-                                     (sr (od--r rng start-row)) (lr (or (omnidiff-engine-range-last-row rng tot) sr))
-                                     (b0 (od--clamp (/ (* sr nb) tot) 0 (1- nb))) (b1 (od--clamp (/ (* lr nb) tot) b0 (1- nb))))
-                                (cl-loop for bi from b0 to b1 for c = (aref vec bi) do
-                                         (aset vec bi (if (null c) (cons op 1) (cons (if (> prio (omnidiff-theme-op-priority (car c))) op (car c)) (1+ (cdr c))))))))))
-                        (dotimes (i 50) (when-let* ((cell (aref gb i)) (fill (plist-get colors (or (nth 2 (assq (car cell) od--op-meta)) :accent))))
-                                          (push (format "<rect x=\"%d\" y=\"1.5\" width=\"2\" height=\"7\" rx=\"0.5\" fill=\"%s\"/>" (+ 2 (* i 2)) fill) rects)))
-                        (setf minimap-cache (list :rev rev :total tot :b-hunks bh :a-hunks ah :colors colors :gui-rects (apply #'concat (nreverse rects))
-                                                  :tty-buckets tb :last-gui-p nil :last-cursor-bucket nil :rendered nil)))))
-             (gui-p (and (display-graphic-p) (image-type-available-p 'svg))) (nb (if gui-p 50 16))
-             (pane (omnidiff-dual--pane session active-side)) (buf (od--p pane buf))
-             (crow (if (not (buffer-live-p buf)) 0
-                     (let ((pt (with-current-buffer buf (point))) (cr (and sync-cache (plist-get sync-cache :row))))
-                       (if (and (integerp cr) (eq (car-safe last-cursor-state) active-side) (eql (cdr-safe last-cursor-state) pt)) cr
-                         (car (omnidiff-dual--point-to-row-byte-col buf (od--p pane line-starts) pt (od--p pane lines-tick)))))))
-             (bkt (od--clamp (/ (* crow nb) tot) 0 (1- nb))))
-        (od--pl cache (rendered last-gui-p last-cursor-bucket colors gui-rects tty-buckets)
-          (if (and rendered (eq last-gui-p gui-p) (eql last-cursor-bucket bkt)) rendered
-            (let ((ren (propertize
-                        (if gui-p " "
-                          (apply #'concat
-                                 (cl-loop for i below 16 for cell = (aref tty-buckets i)
-                                          for bf = (if cell (or (nth 1 (assq (car cell) od--op-meta)) 'omnidiff-dual-gutter-update) 'omnidiff-dual-header-meta)
-                                          collect (propertize (cond ((null cell) "·") ((>= (cdr cell) 2) "█") (t "▄"))
-                                                              'face (if (= i bkt) (list :inherit bf :underline t) bf)))))
-                        'mouse-face 'highlight 'help-echo "Click minimap to jump to position in file" 'keymap omnidiff-dual--minimap-map)))
-              (when gui-p
-                (let ((svg (format "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"104\" height=\"10\" viewBox=\"0 0 104 10\"><rect x=\"0.5\" y=\"0.5\" width=\"103\" height=\"9\" rx=\"3\" ry=\"3\" fill=\"%s\" stroke=\"%s\" stroke-width=\"1\"/>%s<rect x=\"%d\" y=\"0.5\" width=\"3\" height=\"9\" rx=\"1\" fill=\"%s\" fill-opacity=\"0.9\"/></svg>"
-                                   (or (plist-get colors :bg-chrome) "#262636") (or (plist-get colors :border) "#4d4e5b") gui-rects (+ 1 (* bkt 2)) (or (plist-get colors :accent) "#61afef"))))
-                  (add-text-properties 0 1 (list 'face 'omnidiff-dual-header-meta 'display (create-image svg 'svg t :ascent 'center)) ren)))
-              (plist-put cache :last-gui-p gui-p) (plist-put cache :last-cursor-bucket bkt) (plist-put cache :rendered ren) ren)))))))
+  (when (omnidiff-dual--session-show-minimap session)
+    (let* ((jd (omnidiff-dual--session-json-diff session))
+           (bh (and jd (omnidiff-json-side-hunks (omnidiff-json-diff-before jd))))
+           (ah (and jd (omnidiff-json-side-hunks (omnidiff-json-diff-after jd))))
+           (tot (max 1
+                     (omnidiff-dual--pane-line-count (omnidiff-dual--session-before-pane session))
+                     (omnidiff-dual--pane-line-count (omnidiff-dual--session-after-pane session))))
+           (rev (omnidiff-theme-revision))
+           (mc (omnidiff-dual--session-minimap-cache session))
+           (cache (if (and mc (eql (plist-get mc :rev) rev) (eql (plist-get mc :total) tot)
+                           (eq (plist-get mc :b-hunks) bh) (eq (plist-get mc :a-hunks) ah))
+                      mc
+                    (setf (omnidiff-dual--session-minimap-cache session)
+                          (omnidiff-dual--build-minimap-cache bh ah tot rev))))
+           (gui-p (and (display-graphic-p) (image-type-available-p 'svg)))
+           (nb (if gui-p 50 16))
+           (bkt (omnidiff-dual--clamp
+                 (/ (* (omnidiff-dual--minimap-cursor-row session) nb) tot) 0 (1- nb))))
+      (if (and (plist-get cache :rendered)
+               (eq (plist-get cache :last-gui-p) gui-p)
+               (eql (plist-get cache :last-cursor-bucket) bkt))
+          (plist-get cache :rendered)
+        (let* ((colors (plist-get cache :colors))
+               (ren (propertize
+                     (if gui-p " " (omnidiff-dual--format-minimap-tty
+                                    (plist-get cache :tty-buckets) bkt))
+                     'mouse-face 'highlight
+                     'help-echo "Click minimap to jump to position in file"
+                     'keymap omnidiff-dual--minimap-map)))
+          (when gui-p
+            (let ((svg (format
+                        (concat "<svg xmlns=\"http://www.w3.org/2000/svg\" "
+                                "width=\"104\" height=\"10\" viewBox=\"0 0 104 10\">"
+                                "<rect x=\"0.5\" y=\"0.5\" width=\"103\" height=\"9\" "
+                                "rx=\"3\" ry=\"3\" fill=\"%s\" stroke=\"%s\" stroke-width=\"1\"/>"
+                                "%s<rect x=\"%d\" y=\"0.5\" width=\"3\" height=\"9\" "
+                                "rx=\"1\" fill=\"%s\" fill-opacity=\"0.9\"/></svg>")
+                        (or (plist-get colors :bg-chrome) "#262636")
+                        (or (plist-get colors :border) "#4d4e5b")
+                        (plist-get cache :gui-rects)
+                        (+ 1 (* bkt 2))
+                        (or (plist-get colors :accent) "#61afef"))))
+              (add-text-properties
+               0 1 (list 'face 'omnidiff-dual-header-meta
+                         'display (create-image svg 'svg t :ascent 'center))
+               ren)))
+          (plist-put cache :last-gui-p gui-p)
+          (plist-put cache :last-cursor-bucket bkt)
+          (plist-put cache :rendered ren)
+          ren)))))
+
+(defun omnidiff-dual--header-before-parts (jd win-w single-p sum mm cnt)
+  "Build `(PARTS . EXTRA-COLS)' for the BEFORE pane header line."
+  (let* ((hm 'omnidiff-dual-header-meta)
+         (hb 'omnidiff-dual-header-badge)
+         (sp (propertize "  " 'face hm))
+         (sep (propertize " · " 'face hm))
+         (lang (and jd (or (omnidiff-json-side-language (omnidiff-json-diff-before jd))
+                           (omnidiff-json-side-language (omnidiff-json-diff-after jd)))))
+         parts
+         (cols 10))
+    (cl-flet ((am (p s)
+                (push p parts) (push (propertize s 'face hm) parts)
+                (cl-incf cols (+ (string-width p) (string-width s))))
+              (ab (p s)
+                (let ((b (concat " " s " ")))
+                  (push p parts) (push (propertize b 'face hb) parts)
+                  (cl-incf cols (+ (string-width p) (string-width b))))))
+      (when (and lang (>= win-w 62)) (am sep lang))
+      (when sum (ab sp sum))
+      (when mm
+        (push sp parts)
+        (push mm parts)
+        (cl-incf cols (+ 2 (if (display-graphic-p) 15 16))))
+      (am sp cnt)
+      (when single-p (am sep "single (o:flip)")))
+    (cons (nreverse parts) cols)))
+
+(defun omnidiff-dual--header-after-parts (session nav rev-p prog win-w single-p sum mm cnt)
+  "Build `(PARTS . EXTRA-COLS)' for the AFTER pane header line."
+  (let* ((hm 'omnidiff-dual-header-meta)
+         (hb 'omnidiff-dual-header-badge)
+         (sp (propertize "  " 'face hm))
+         (sep (propertize " · " 'face hm))
+         (sp1 (propertize " " 'face hm))
+         (editing-p (omnidiff-dual--session-editing-p session))
+         (editable-p (omnidiff-dual--session-editable-after-p session))
+         (fi (plist-get nav :file-index))
+         (ft (plist-get nav :file-total))
+         (rc (or (car-safe prog) 0))
+         (rt (or (cdr-safe prog) 0))
+         (fstr (string-join
+                (delq nil (list (when (and (integerp fi) (integerp ft) (> ft 0))
+                                  (format "file %d/%d" fi ft))
+                                (when (and (> rc 0) (> rt 0))
+                                  (format "reviewed %d/%d" rc rt))))
+                " · "))
+         (pp (string-join
+              (delq nil (list (symbol-name (or (omnidiff-dual--session-preset session) 'default))
+                              (when (omnidiff-dual--session-whole-updates session) "+whole")
+                              (when (omnidiff-dual--session-paint-reindent-moves session)
+                                "+reindent")))
+              " "))
+         parts
+         (cols 10))
+    (cl-flet ((am (p s)
+                (push p parts) (push (propertize s 'face hm) parts)
+                (cl-incf cols (+ (string-width p) (string-width s))))
+              (ab (p s)
+                (let ((b (concat " " s " ")))
+                  (push p parts) (push (propertize b 'face hb) parts)
+                  (cl-incf cols (+ (string-width p) (string-width b))))))
+      (when rev-p (ab sp1 "✓"))
+      (when editing-p (ab sp1 "EDIT"))
+      (when (and sum single-p) (ab sp sum))
+      (ab sp pp)
+      (unless (string-empty-p fstr) (am sp fstr))
+      (when (and mm single-p)
+        (push sp parts)
+        (push mm parts)
+        (cl-incf cols (+ 2 (if (display-graphic-p) 15 16))))
+      (when single-p (am sep (concat cnt " · o:flip")))
+      (when (>= win-w 72)
+        (am sp (cond (editing-p "M-n/p C-c r C-c C-c:review C-c ?")
+                     (editable-p "n/p i:inspect RET r/u e ? q")
+                     (t "n/p i:inspect RET z ? q")))))
+    (cons (nreverse parts) cols)))
+
 (defun omnidiff-dual--header-line ()
   "Build cached dynamic `header-line-format' string for the current dual pane."
-  (when-let* ((session (omnidiff-dual-active-session)) (side omnidiff-dual--side))
-    (od--ws session (active-side json-diff stops stop-index display-path minimap-cache nav-callbacks
-                     editing-p editable-after-p preset whole-updates paint-reindent-moves)
-      (od--wp (omnidiff-dual--pane session side) (label header-cache)
-        (let* ((bp (eq side 'before)) (win (get-buffer-window (current-buffer))) (win-w (if (window-live-p win) (window-body-width win) 80))
-               (single-p (eq (od--eff-layout session) 'single)) (act-p (or single-p (eq side active-side)))
-               (tstops (length stops)) (raw-lbl (or label display-path (if bp "before" "after")))
-               (mm (when (or bp single-p) (omnidiff-dual--render-minimap session))) (mb (and mm (plist-get minimap-cache :last-cursor-bucket)))
-               (nav (unless bp nav-callbacks)) (rev-p (when-let* ((fn (plist-get nav :reviewed-p))) (and (functionp fn) (ignore-errors (funcall fn)) t)))
-               (prog (when-let* ((fn (plist-get nav :review-progress))) (when (functionp fn) (ignore-errors (funcall fn)))))
-               (key (nconc (list win-w (omnidiff-theme-revision) (display-graphic-p) single-p act-p json-diff tstops stop-index raw-lbl mb)
-                           (unless bp (list editing-p editable-after-p preset whole-updates paint-reindent-moves
-                                            (plist-get nav :file-index) (plist-get nav :file-total) rev-p prog)))))
-          (if (and header-cache (eq (cadr header-cache) mm) (equal (car header-cache) key)) (nth 2 header-cache)
-            (let* ((hm 'omnidiff-dual-header-meta) (hb 'omnidiff-dual-header-badge)
-                   (sp (propertize "  " 'face hm)) (sep (propertize " · " 'face hm)) (sp1 (propertize " " 'face hm))
-                   (pf (if bp (if act-p 'omnidiff-dual-header-before 'omnidiff-dual-header-before-inactive)
-                         (if act-p 'omnidiff-dual-header-after 'omnidiff-dual-header-after-inactive)))
-                   (sum (and json-diff (omnidiff-engine-summary-label (od--jd json-diff summary))))
-                   (cnt (if (> tstops 0) (format "change %d/%d" (od--clamp stop-index 1 tstops) tstops) "no changes")) parts (cols 10))
-              (cl-flet ((am (p s) (push p parts) (push (propertize s 'face hm) parts) (cl-incf cols (+ (string-width p) (string-width s))))
-                        (ab (p s) (let ((b (concat " " s " "))) (push p parts) (push (propertize b 'face hb) parts) (cl-incf cols (+ (string-width p) (string-width b)))))
-                        (amm () (when (and mm (or bp single-p)) (push sp parts) (push mm parts) (cl-incf cols (+ 2 (if (display-graphic-p) 15 16))))))
-                (if bp
-                    (let ((lang (and json-diff (or (od--js (od--jd json-diff before) language) (od--js (od--jd json-diff after) language)))))
-                      (when (and lang (>= win-w 62)) (am sep lang)) (when sum (ab sp sum)) (amm) (am sp cnt)
-                      (when single-p (am sep "single (o:flip)")))
-                  (let* ((fi (plist-get nav :file-index)) (ft (plist-get nav :file-total)) (rc (or (car-safe prog) 0)) (rt (or (cdr-safe prog) 0))
-                         (fstr (string-join (delq nil (list (when (and (integerp fi) (integerp ft) (> ft 0)) (format "file %d/%d" fi ft))
-                                                            (when (and (> rc 0) (> rt 0)) (format "reviewed %d/%d" rc rt)))) " · "))
-                         (pp (string-join (delq nil (list (symbol-name (or preset 'default)) (when whole-updates "+whole") (when paint-reindent-moves "+reindent"))) " ")))
-                    (when rev-p (ab sp1 "✓")) (when editing-p (ab sp1 "EDIT")) (when (and sum single-p) (ab sp sum)) (ab sp pp)
-                    (unless (string-empty-p fstr) (am sp fstr)) (amm) (when single-p (am sep (concat cnt " · o:flip")))
-                    (when (>= win-w 72) (am sp (cond (editing-p "M-n/p C-c r C-c C-c:review C-c ?") (editable-after-p "n/p i:inspect RET r/u e ? q") (t "n/p i:inspect RET z ? q")))))))
-              (let* ((lbl (omnidiff-engine-truncate-path raw-lbl (max 14 (- win-w cols 2))))
-                     (fmt (apply #'concat (propertize (if bp " BEFORE " " AFTER  ") 'face pf)
-                                 (propertize (concat " " lbl) 'face (if act-p 'omnidiff-dual-header-file hm)) (nreverse parts))))
-                (setf header-cache (list key mm fmt)) fmt))))))))
+  (when-let* ((session (omnidiff-dual-active-session))
+              (side omnidiff-dual--side))
+    (let* ((pane (omnidiff-dual--pane session side))
+           (bp (eq side 'before))
+           (win (get-buffer-window (current-buffer)))
+           (win-w (if (window-live-p win) (window-body-width win) 80))
+           (single-p (eq (omnidiff-dual--effective-layout session) 'single))
+           (act-p (or single-p (eq side (omnidiff-dual--session-active-side session))))
+           (jd (omnidiff-dual--session-json-diff session))
+           (tstops (length (omnidiff-dual--session-stops session)))
+           (sidx (omnidiff-dual--session-stop-index session))
+           (raw-lbl (or (omnidiff-dual--pane-label pane)
+                        (omnidiff-dual--session-display-path session)
+                        (if bp "before" "after")))
+           (mm (when (or bp single-p) (omnidiff-dual--render-minimap session)))
+           (mb (and mm (plist-get (omnidiff-dual--session-minimap-cache session)
+                                  :last-cursor-bucket)))
+           (nav (unless bp (omnidiff-dual--session-nav-callbacks session)))
+           (rev-p (when-let* ((fn (plist-get nav :reviewed-p)))
+                    (and (functionp fn) (ignore-errors (funcall fn)) t)))
+           (prog (when-let* ((fn (plist-get nav :review-progress)))
+                   (when (functionp fn) (ignore-errors (funcall fn)))))
+           (key (nconc (list win-w (omnidiff-theme-revision) (display-graphic-p)
+                             single-p act-p jd tstops sidx raw-lbl mb)
+                       (unless bp
+                         (list (omnidiff-dual--session-editing-p session)
+                               (omnidiff-dual--session-editable-after-p session)
+                               (omnidiff-dual--session-preset session)
+                               (omnidiff-dual--session-whole-updates session)
+                               (omnidiff-dual--session-paint-reindent-moves session)
+                               (plist-get nav :file-index) (plist-get nav :file-total)
+                               rev-p prog))))
+           (hc (omnidiff-dual--pane-header-cache pane)))
+      (if (and hc (eq (cadr hc) mm) (equal (car hc) key))
+          (nth 2 hc)
+        (let* ((pf (if bp
+                       (if act-p 'omnidiff-dual-header-before
+                         'omnidiff-dual-header-before-inactive)
+                     (if act-p 'omnidiff-dual-header-after
+                       'omnidiff-dual-header-after-inactive)))
+               (sum (and jd (omnidiff-engine-summary-label (omnidiff-json-diff-summary jd))))
+               (cnt (if (> tstops 0)
+                        (format "change %d/%d" (omnidiff-dual--clamp sidx 1 tstops) tstops)
+                      "no changes"))
+               (pc (if bp
+                       (omnidiff-dual--header-before-parts jd win-w single-p sum mm cnt)
+                     (omnidiff-dual--header-after-parts
+                      session nav rev-p prog win-w single-p sum mm cnt)))
+               (lbl (omnidiff-engine-truncate-path raw-lbl (max 14 (- win-w (cdr pc) 2))))
+               (fmt (apply #'concat
+                           (propertize (if bp " BEFORE " " AFTER  ") 'face pf)
+                           (propertize (concat " " lbl)
+                                       'face (if act-p 'omnidiff-dual-header-file
+                                               'omnidiff-dual-header-meta))
+                           (car pc))))
+          (setf (omnidiff-dual--pane-header-cache pane) (list key mm fmt))
+          fmt)))))
+
 (defun omnidiff-dual--refresh-headers (session)
-  (dolist (side '(before after)) (od--wp (omnidiff-dual--pane session side) (buf header-cache) (setf header-cache nil) (when (buffer-live-p buf) (with-current-buffer buf (force-mode-line-update))))))
+  "Invalidate cached header lines and trigger mode-line refresh on SESSION."
+  (dolist (side '(before after))
+    (let* ((pane (omnidiff-dual--pane session side))
+           (buf (omnidiff-dual--pane-buf pane)))
+      (setf (omnidiff-dual--pane-header-cache pane) nil)
+      (when (buffer-live-p buf)
+        (with-current-buffer buf (force-mode-line-update))))))
+
+(defun omnidiff-dual--clear-right-lineno (session &optional buf)
+  "Clear outer right-margin line-number overlays on SESSION's AFTER pane."
+  (let* ((ap (omnidiff-dual--session-after-pane session))
+         (rc (omnidiff-dual--pane-right-lineno-cache ap)))
+    (setf (omnidiff-dual--pane-right-lineno-cache ap)
+          (omnidiff-linkmap-clear-right-lineno rc (or buf (omnidiff-dual--pane-buf ap))))))
+
 (defun omnidiff-dual--on-theme-apply ()
+  "Invalidate cached minimap, right line numbers, and link-map SVG on theme change."
   (dolist (s omnidiff-dual--sessions)
-    (od--ss s minimap-cache nil link-map-cache-key nil right-lineno-cache nil)
-    (when-let* ((bb (od--s s bridge-buf))) (when (buffer-live-p bb) (with-current-buffer bb (force-mode-line-update))))
-    (omnidiff-dual--schedule-link-map-update s 0) (omnidiff-dual--refresh-headers s)))
+    (omnidiff-dual--clear-right-lineno s (omnidiff-dual-session-after-buf s))
+    (let ((lm (omnidiff-dual--session-linkmap s)))
+      (setf (omnidiff-dual--session-minimap-cache s) nil
+            (omnidiff-linkmap--state-viewport-key lm) nil
+            (omnidiff-linkmap--state-base-cache lm) nil)
+      (when-let* ((bb (omnidiff-linkmap--state-bridge-buf lm)))
+        (when (buffer-live-p bb)
+          (with-current-buffer bb (force-mode-line-update)))))
+    (omnidiff-dual--schedule-link-map-update s 0)
+    (omnidiff-dual--refresh-headers s)))
+
 (add-hook 'omnidiff-theme-after-apply-hook #'omnidiff-dual--on-theme-apply)
 
-;;; Live SVG Bezier link map
-(defun omnidiff-dual--link-map-capable-p () "Return non-nil when display supports SVG link map."
-  (and (display-graphic-p) (fboundp 'image-type-available-p) (image-type-available-p 'svg)))
-(defun omnidiff-dual--link-map-bridge-metrics (win) "Return `(W H BODY-TOP)' px for WIN."
-  (list (max 1 (1- (window-body-width win t))) (max 1 (window-body-height win t)) (nth 1 (window-body-pixel-edges win))))
-(defun omnidiff-dual--link-map-create-svg-image (svg) "Create 1:1 SVG image descriptor from SVG." (create-image svg 'svg t :scale 1 :ascent 0 :margin 0))
-(defun omnidiff-dual-link-map-window-p (window) "Return non-nil when WINDOW shows a link-map bridge."
+(defun omnidiff-dual-link-map-window-p (window)
+  "Return non-nil when WINDOW displays an active Dual link-map bridge."
   (and (window-live-p window)
-       (when-let* ((b (window-buffer window)) (_ (buffer-live-p b)) (s (buffer-local-value 'omnidiff-dual--session b)))
-         (and (omnidiff-dual--session-p s) (memq s omnidiff-dual--sessions) (eq b (od--s s bridge-buf))))))
-(defun od--lcols (op colors)
-  (let ((m (or (assq op od--op-meta) (assq 'update od--op-meta))))
-    (cons (or (plist-get colors (nth 4 m)) (nth 5 m)) (or (plist-get colors (nth 6 m)) (nth 7 m)))))
-(defun od--nonws-bytes (str &optional c0 c1)
-  "Return UTF-8 byte count of non-whitespace characters in STR[C0..C1)."
-  (let ((i (or c0 0)) (end (min (length str) (or c1 (length str)))) (tot 0))
-    (while (< i end)
-      (let ((ch (aref str i)))
-        (unless (or (eq ch ?\s) (<= ?\t ch ?\r)
-                    (and (>= ch 128) (or (memq ch '(#x0085 #x00a0 #x1680 #x2028 #x2029 #x202f #x205f #x3000)) (<= #x2000 ch #x200a))))
-          (cl-incf tot (cond ((< ch #x80) 1) ((< ch #x800) 2) ((< ch #x10000) 3) (t 4)))))
-      (cl-incf i))
-    tot))
-(defun od--pane-line-str (pane row)
-  (od--wp pane (buf (starts line-starts))
-    (when (and (buffer-live-p buf) starts (>= row 0) (< row (length starts)))
-      (od--ww buf
-        (let* ((slen (length starts)) (pmax (point-max)) (beg (aref starts row)))
-          (when (<= beg pmax)
-            (let ((end (min pmax (if (< (1+ row) slen) (1- (aref starts (1+ row))) pmax))))
-              (buffer-substring-no-properties beg (max beg end)))))))))
-(defun od--range-row-char-span (rng row line)
-  (let* ((sr (od--r rng start-row)) (er (od--r rng end-row))
-         (c0 (if (= row sr) (omnidiff-engine-line-byte-to-char line (od--r rng start-col)) 0))
-         (c1 (if (< row er) (length line) (omnidiff-engine-line-byte-to-char line (od--r rng end-col)))))
-    (when (< c0 c1) (cons c0 c1))))
-(defun omnidiff-dual--link-block-active-substop (blk stop-index)
-  "Return `(IDX B0 B1 A0 A1)' sub-stop entry in BLK for STOP-INDEX, or nil."
-  (when (and blk (integerp stop-index))
-    (or (assq stop-index (od--lb blk stops))
-        (when (eql (od--lb blk stop-index) stop-index)
-          (list stop-index (od--lb blk b0) (od--lb blk b1) (od--lb blk a0) (od--lb blk a1))))))
-(defun omnidiff-dual--move-anchor (range lines)
-  "Return the in-bounds start of RANGE, even if its end is inverted.
-An unusable end is not evidence of a span.  Draw just the anchor and
-never hand an inferred extent to the revert machinery."
-  (when (and range (<= 0 (od--r range start-row)) (< (od--r range start-row) lines))
-    (od--r range start-row)))
+       (when-let* ((b (window-buffer window))
+                   (_ (buffer-live-p b))
+                   (s (buffer-local-value 'omnidiff-dual--session b)))
+         (and (omnidiff-dual--session-p s)
+              (memq s omnidiff-dual--sessions)
+              (eq b (omnidiff-dual--session-bridge-buf s))))))
 
 (defun omnidiff-dual--build-link-blocks (session)
-  (od--ws session (stops alignment before-pane after-pane)
-    (let ((nb (od--plc before-pane)) (na (od--plc after-pane)) edits moves merged)
-      (when (and stops alignment)
-        (cl-flet ((rrows (rng n) (when (and rng (> n 0)) (when-let* ((lr (omnidiff-engine-range-last-row rng n))) (cons (od--clamp (od--r rng start-row) 0 lr) (1+ lr)))))
-                  (partial-move-p (pane row rng &optional tiny-only)
-                    (when-let* ((line (od--pane-line-str pane row)))
-                      (let* ((full (od--nonws-bytes line))
-                             (sp (od--range-row-char-span rng row line))
-                             (mv (if sp (od--nonws-bytes line (car sp) (cdr sp)) 0)))
-                        (and (> full 0) (< mv full)
-                             (or (not tiny-only) (< mv omnidiff-dual-link-map-min-move-bytes))))))
-                  (unp (side sp sn dn)
-                    (let (lo hi)
-                      (cl-loop for r from (car sp) below (cdr sp) for m = (omnidiff-engine-alignment-direct-anchor alignment side r)
-                               when (and m (>= m 0) (< m dn)) do (setq lo (if lo (min lo m) m) hi (if hi (max hi m) m)))
-                      (if lo (cons lo (1+ hi))
-                        (let ((s (if (<= dn 0) 0
-                                   (let ((bp (eq side 'before)))
-                                     (pcase-let* ((`(,pr . ,nx) (omnidiff-engine-alignment-surrounding-anchors alignment side (car sp) (max (car sp) (1- (cdr sp)))))
-                                                  (d0 (if pr (1+ (if bp (cdr pr) (car pr))) 0)) (d1 (if nx (if bp (cdr nx) (car nx)) dn)))
-                                       (if (>= d0 d1) (od--clamp d0 0 dn)
-                                         (let ((s0 (if pr (1+ (if bp (car pr) (cdr pr))) 0)) (s1 (if nx (if bp (car nx) (cdr nx)) sn)))
-                                           (od--clamp (+ d0 (round (* (float (max 0 (- (car sp) s0))) (- d1 d0)) (max 1 (- s1 s0)))) d0 d1))))))))
-                          (cons s s))))))
-          (dolist (stop stops)
-            (let* ((op (od--st stop operation)) (side (od--st stop side)) (rng (od--st stop range)) (cp (od--st stop counterpart-range))
-                   (paired (and cp (od--ne-p cp) (eq (od--st stop counterpart-side) (od--other side)))) bsp asp btp atp)
-              (cond (paired (setq bsp (rrows (if (eq side 'before) rng cp) nb) asp (rrows (if (eq side 'after) rng cp) na) btp t atp t))
-                    ((and (eq op 'move) cp)
-                     (when-let* ((r (omnidiff-dual--move-anchor cp (if (eq side 'before) na nb))))
-                       (if (eq side 'before)
-                           (setq bsp (rrows rng nb) btp t asp (cons r r))
-                         (setq asp (rrows rng na) atp t bsp (cons r r)))))
-                    ((eq side 'after) (when-let* ((as (rrows rng na))) (setq asp as bsp (unp 'after as na nb) btp nil atp t)))
-                    (t (when-let* ((bs (rrows rng nb))) (setq bsp bs asp (unp 'before bs nb na) btp t atp nil))))
-              (when (and bsp asp (or (< (car bsp) (cdr bsp)) (< (car asp) (cdr asp))))
-                (unless (and (eq op 'move) (= (- (cdr bsp) (car bsp)) 1) (= (- (cdr asp) (car asp)) 1)
-                             (let ((same-row (eql (omnidiff-engine-alignment-direct-anchor alignment 'before (car bsp)) (car asp))))
-                               (if paired
-                                   (and (partial-move-p before-pane (car bsp) (if (eq side 'before) rng cp) (not same-row))
-                                        (partial-move-p after-pane (car asp) (if (eq side 'after) rng cp) (not same-row)))
-                                 (partial-move-p (if (eq side 'before) before-pane after-pane)
-                                                 (if (eq side 'before) (car bsp) (car asp)) rng (not same-row)))))
-                  (let* ((idx (od--st stop index))
-                         (blk (make-omnidiff-dual--link-block
-                               :op op :b0 (car bsp) :b1 (cdr bsp) :a0 (car asp) :a1 (cdr asp)
-                               :stop-index idx :stops (list (list idx (car bsp) (cdr bsp) (car asp) (cdr asp)))
-                               :b-touched-p btp :a-touched-p atp)))
-                    (if (eq op 'move) (push blk moves) (push blk edits)))))))))
-      (setq edits (sort (nreverse edits) (lambda (x y) (cl-loop for f in '(omnidiff-dual--link-block-b0 omnidiff-dual--link-block-a0 omnidiff-dual--link-block-b1 omnidiff-dual--link-block-a1)
-                                                                for vx = (funcall f x) for vy = (funcall f y) when (/= vx vy) return (< vx vy)))))
-      (cl-flet ((pk (p c hp hc fn) (cond ((and hp hc) (funcall fn p c)) (hp p) (hc c) (t (funcall fn p c)))))
-        (dolist (cur edits)
-          (if-let* ((prev (car merged)))
-              (od--wlb prev ((pop op) (pb0 b0) (pb1 b1) (pa0 a0) (pa1 a1) (pstops stops) (pbt b-touched-p) (pat a-touched-p))
-                (od--wlb cur ((cop op) (cb0 b0) (cb1 b1) (ca0 a0) (ca1 a1) (cstops stops) (cbt b-touched-p) (cat a-touched-p))
-                  (let ((phb (< pb0 pb1)) (chb (< cb0 cb1)) (pha (< pa0 pa1)) (cha (< ca0 ca1)))
-                    (if (or (and phb chb (< cb0 pb1) (< pb0 cb1))
-                            (and pha cha (< ca0 pa1) (< pa0 ca1))
-                            (and (eq pop cop) (eq phb chb) (eq pha cha) (= pb1 cb0) (= pa1 ca0))
-                            (and phb (not pha) (not chb) cha (<= pb0 cb0) (<= cb0 pb1) (<= ca0 pa0) (<= pa0 ca1))
-                            (and (not phb) pha chb (not cha) (<= cb0 pb0) (<= pb0 cb1) (<= pa0 ca0) (<= ca0 pa1)))
-                        (setf pop (if (eq pop cop) pop 'update)
-                              pb0 (pk pb0 cb0 phb chb #'min) pb1 (pk pb1 cb1 phb chb #'max)
-                              pa0 (pk pa0 ca0 pha cha #'min) pa1 (pk pa1 ca1 pha cha #'max)
-                              pstops (append pstops cstops) pbt (or pbt cbt) pat (or pat cat))
-                      (push cur merged)))))
-            (push cur merged))))
-      (setq merged (nreverse merged))
-      (let ((b-need (make-hash-table :test #'eql)) (a-need (make-hash-table :test #'eql)))
-        (dolist (blk merged)
-          (od--wlb blk (b0 b1 a0 a1 (btp b-touched-p) (atp a-touched-p))
-            (when (and (or btp atp) (= (- b1 b0) 1) (= (- a1 a0) 1))
-              (when btp (puthash b0 t b-need))
-              (when atp (puthash a0 t a-need)))))
-        (when (or (> (hash-table-count b-need) 0) (> (hash-table-count a-need) 0))
-          (cl-flet ((index-hunks (side need n)
-                      (let ((tbl (make-hash-table :test #'eql))
-                            (hunks (when-let* ((js (od--sjson session side))) (od--js js hunks)))
-                            nkeys)
-                        (when (and hunks (> (hash-table-count need) 0))
-                          (maphash (lambda (k _) (push k nkeys)) need)
-                          (dolist (h hunks)
-                            (unless (eq (od--h h operation) 'move)
-                              (when-let* ((rng (od--h h range)) (lr (omnidiff-engine-range-last-row rng n)) (sr (od--r rng start-row)))
-                                (if (<= (- lr sr) (length nkeys))
-                                    (cl-loop for r from sr to lr when (gethash r need) do (push rng (gethash r tbl)))
-                                  (dolist (r nkeys) (when (and (<= sr r) (<= r lr)) (push rng (gethash r tbl)))))))))
-                        tbl))
-                    (row-inline-p (pane tbl row)
-                      (when-let* ((rngs (gethash row tbl)) (line (od--pane-line-str pane row)))
-                        (let* ((tot (od--nonws-bytes line))
-                               (spans (sort (cl-loop for rng in rngs for sp = (od--range-row-char-span rng row line) when sp collect sp)
-                                            (lambda (x y) (< (car x) (car y)))))
-                               (chg 0) cur-s cur-e)
-                          (dolist (sp spans)
-                            (if (null cur-s) (setq cur-s (car sp) cur-e (cdr sp))
-                              (if (<= (car sp) cur-e) (setq cur-e (max cur-e (cdr sp)))
-                                (cl-incf chg (od--nonws-bytes line cur-s cur-e))
-                                (setq cur-s (car sp) cur-e (cdr sp)))))
-                          (when cur-s (cl-incf chg (od--nonws-bytes line cur-s cur-e)))
-                          (and (>= (- tot chg) 4) (< chg (* 0.70 tot)))))))
-            (let ((btbl (index-hunks 'before b-need nb)) (atbl (index-hunks 'after a-need na)))
-              (dolist (blk merged)
-                (od--wlb blk (b0 b1 a0 a1 (btp b-touched-p) (atp a-touched-p) (inl inline-p))
-                  (when (and (or btp atp) (= (- b1 b0) 1) (= (- a1 a0) 1)
-                             (or (not btp) (row-inline-p before-pane btbl b0))
-                             (or (not atp) (row-inline-p after-pane atbl a0)))
-                    (setf inl t))))))))
-      (nconc merged (nreverse moves)))))
+  "Build paired `omnidiff-dual--link-block' list for SESSION."
+  (let* ((bp (omnidiff-dual--session-before-pane session))
+         (ap (omnidiff-dual--session-after-pane session))
+         (bj (omnidiff-dual--side-json session 'before))
+         (aj (omnidiff-dual--side-json session 'after)))
+    (omnidiff-linkmap-build-blocks
+     (omnidiff-dual--session-stops session)
+     (omnidiff-dual--session-alignment session)
+     (and bj (omnidiff-json-side-hunks bj))
+     (and aj (omnidiff-json-side-hunks aj))
+     (omnidiff-dual--pane-line-count bp)
+     (omnidiff-dual--pane-line-count ap)
+     (lambda (row) (omnidiff-dual-pane-line-string bp row))
+     (lambda (row) (omnidiff-dual-pane-line-string ap row))
+     omnidiff-dual-link-map-min-move-bytes)))
+
 (defun omnidiff-dual--prepare-link-map (session)
-  "Build missing blocks for a visible bridge and schedule its redraw."
-  (when (od--lm-active-p session)
-    (when (and (od--s session stops) (not (od--s session link-blocks)))
-      (setf (od--s session link-blocks) (omnidiff-dual--build-link-blocks session)))
+  "Build missing link blocks for a visible bridge and schedule its redraw."
+  (when (omnidiff-dual--link-map-active-p session)
+    (when (and (omnidiff-dual--session-stops session)
+               (not (omnidiff-dual--session-link-blocks session)))
+      (setf (omnidiff-dual--session-link-blocks session)
+            (omnidiff-dual--build-link-blocks session)))
     (omnidiff-dual--schedule-link-map-update session 0)))
+
 (defun omnidiff-dual--refresh-link-maps ()
+  "Invalidate cached SVG viewport keys and redraw all active Dual link maps."
   (dolist (s omnidiff-dual--sessions)
-    (setf (od--s s link-map-cache-key) nil)
+    (let ((lm (omnidiff-dual--session-linkmap s)))
+      (setf (omnidiff-linkmap--state-viewport-key lm) nil
+            (omnidiff-linkmap--state-base-cache lm) nil))
     (omnidiff-dual--prepare-link-map s)))
+
 (defun omnidiff-dual--rebuild-link-maps ()
-  (dolist (s omnidiff-dual--sessions) (setf (od--s s link-blocks) nil))
+  "Rebuild cached link blocks and redraw all active Dual link maps."
+  (dolist (s omnidiff-dual--sessions)
+    (let ((lm (omnidiff-dual--session-linkmap s)))
+      (setf (omnidiff-linkmap--state-blocks lm) nil
+            (omnidiff-linkmap--state-blocks-index lm) nil)))
   (omnidiff-dual--refresh-link-maps))
-(defun omnidiff-dual--set-win-chrome (win lf rf &optional lm rm sb-w sb-type sb-h sb-ht)
-  (when (window-live-p win)
-    (ignore-errors (set-window-fringes win lf rf (eq sb-type 'outside))) (ignore-errors (set-window-margins win lm rm))
-    (unless (eq sb-type 'skip) (ignore-errors (set-window-scroll-bars win sb-w sb-type sb-h sb-ht)))))
-(defun omnidiff-dual--link-map-outer-right-fringe (l-def r-def) "Return AFTER right-fringe px from L-DEF, R-DEF."
-  (let ((l (or l-def 8)) (r (or r-def 8))) (unless (and (zerop l) (zerop r)) (max 8 l r))))
-(defun omnidiff-dual--link-map-split-plan (total-px target-bridge-px divider-w min-pane-px) "Return `(LEFT . BRIDGE)' px or nil."
-  (let* ((div (max 0 (or divider-w 0))) (bpx (+ target-bridge-px div))) (when (>= total-px (+ bpx div (* 2 min-pane-px))) (cons (/ (+ (- total-px bpx) div) 2) bpx))))
+
 (defun omnidiff-dual--sync-pane-chrome (session)
-  (od--ws session (before-pane after-pane right-lineno-cache)
-    (let* ((bb (od--p before-pane buf)) (ab (od--p after-pane buf)) (bw (od--p before-pane win)) (aw (od--p after-pane win))
-           (act (od--lm-active-p session)) (mode omnidiff-dual-link-map-line-numbers)
-           (seamless (and act (memq mode '(outer none)))) (outer (and act (eq mode 'outer))) (none (and act (eq mode 'none))))
-      (cl-flet ((dln (b on) (when (buffer-live-p b) (with-current-buffer b
-                              (unless (eq (and (bound-and-true-p display-line-numbers-mode) t) (and on t)) (display-line-numbers-mode (if on 1 -1)))))))
-        (if (not act)
-            (progn (dolist (w (list bw aw)) (omnidiff-dual--set-win-chrome w nil nil nil nil nil t nil t))
-                   (dolist (b (list bb ab)) (od--clear-ovs b 'right-lineno) (dln b t)) (setf right-lineno-cache nil))
-          (omnidiff-dual--set-win-chrome bw nil 0 nil nil 0 nil nil t) (dln bb (not none))
-          (when (window-live-p aw)
-            (if seamless (let ((fr (window-frame aw)))
-                           (ignore-errors (set-window-fringes aw 0 (omnidiff-dual--link-map-outer-right-fringe (frame-parameter fr 'left-fringe) (frame-parameter fr 'right-fringe)) outer)))
-              (ignore-errors (set-window-fringes aw nil nil nil)))
-            (unless outer (ignore-errors (set-window-margins aw nil nil))))
-          (dln ab (not seamless)) (unless outer (od--clear-ovs ab 'right-lineno) (setf right-lineno-cache nil)))))))
-(defun omnidiff-dual--curve-weight (x)
-  "Return the vertical weight at normalized horizontal coordinate X.
-Both SVG control points lie at half width.  Invert the monotone
-cubic x(t) before evaluating y(t), including on short portal arcs."
-  (cond ((<= x 0) 0.0) ((>= x 1) 1.0)
-        (t (let ((u (float x)))
-             (dotimes (_ 4)
-               (setq u (- u (/ (- (* u (+ 1.5 (* u (- u 1.5)))) x)
-                               (+ 1.5 (* 3 u (1- u)))))))
-             (* u u (- 3.0 (* 2.0 u)))))))
-
-(defun omnidiff-dual--curve-distance (x y x0 x1 y0 y1 vertical)
-  "Handle steep curves where a single rounded X pixel spans many Y pixels.
-Measure along the nearer axis.  For horizontal distance invert the
-Bezier's smoothstep y(t), then evaluate x(t)."
-  (if (or (zerop vertical) (= y0 y1) (< y (min y0 y1)) (> y (max y0 y1))) vertical
-    (let* ((v (/ (float (- y y0)) (- y1 y0)))
-           (u (- 0.5 (sin (/ (asin (- 1.0 (* 2.0 v))) 3.0))))
-           (at-y (+ x0 (* (- x1 x0) u (+ 1.5 (* u (- u 1.5)))))))
-      (min vertical (abs (- x at-y))))))
-
-(defun omnidiff-dual--portal-y (ports right-p up-p height)
-  "Allocate an arrow slot from PORTS for one edge of a HEIGHT pixel map.
-Keep the two directions in separate halves.  Return nil when full."
-  (let* ((edge (cons right-p up-p)) (slot (gethash edge ports 0))
-         (inset (+ 8.0 (* 15.0 slot))))
-    (when (<= inset (* 0.5 height))
-      (puthash edge (1+ slot) ports)
-      (if up-p inset (- height inset)))))
+  "Synchronize fringes, scroll bars, and line numbers across SESSION's panes."
+  (let* ((bp (omnidiff-dual--session-before-pane session))
+         (ap (omnidiff-dual--session-after-pane session))
+         (bb (omnidiff-dual--pane-buf bp))
+         (ab (omnidiff-dual--pane-buf ap))
+         (bw (omnidiff-dual--pane-win bp))
+         (aw (omnidiff-dual--pane-win ap))
+         (act (omnidiff-dual--link-map-active-p session))
+         (mode omnidiff-dual-link-map-line-numbers)
+         (seamless (and act (memq mode '(outer none))))
+         (outer (and act (eq mode 'outer)))
+         (none (and act (eq mode 'none))))
+    (cl-flet ((set-dln (buf on)
+                (when (buffer-live-p buf)
+                  (with-current-buffer buf
+                    (unless (eq (and (bound-and-true-p display-line-numbers-mode) t)
+                                (and on t))
+                      (display-line-numbers-mode (if on 1 -1)))))))
+      (if (not act)
+          (progn
+            (dolist (w (list bw aw))
+              (omnidiff-linkmap-set-win-chrome w nil nil nil nil nil t nil t))
+            (omnidiff-dual--clear-right-lineno session ab)
+            (omnidiff-dual--clear-overlays bb 'right-lineno)
+            (set-dln bb t)
+            (set-dln ab t))
+        (omnidiff-linkmap-set-win-chrome bw nil 0 nil nil 0 nil nil t)
+        (set-dln bb (not none))
+        (when (window-live-p aw)
+          (if seamless
+              (let ((fr (window-frame aw)))
+                (ignore-errors
+                  (set-window-fringes
+                   aw 0
+                   (omnidiff-dual--link-map-outer-right-fringe
+                    (frame-parameter fr 'left-fringe)
+                    (frame-parameter fr 'right-fringe))
+                   outer)))
+            (ignore-errors (set-window-fringes aw nil nil nil)))
+          (unless outer (ignore-errors (set-window-margins aw nil nil))))
+        (set-dln ab (not seamless))
+        (unless outer (omnidiff-dual--clear-right-lineno session ab))))))
 
 (defun omnidiff-dual--link-map-click (event)
   "Jump to the change stop corresponding to the Bezier ribbon clicked by EVENT."
   (interactive "e")
-  (let* ((st (event-start event)) (win (posn-window st)) (buf (and (window-live-p win) (window-buffer win))))
-    (when-let* ((_ (buffer-live-p buf)) (s (with-current-buffer buf omnidiff-dual--session)) (_ (memq s omnidiff-dual--sessions))
-                (xy (posn-object-x-y st)) (x (car-safe xy)) (y (cdr-safe xy)) (_ (and (numberp x) (numberp y))))
-      (od--ws s (link-map-w link-map-hitboxes stops)
-        (when link-map-hitboxes
-          (let ((fw (float (max 1 link-map-w))) best-si best-edist best-dist best-span)
-            (dolist (hb link-map-hitboxes)
-              (pcase-let* ((`(,yL0 ,yL1 ,yR0 ,yR1 ,si . ,xb) hb)
-                           (has-x (and (consp xb) (numberp (car xb)) (numberp (cadr xb))))
-                           (x0 (and has-x (float (car xb)))) (x1 (and has-x (float (cadr xb)))))
-                (when (and (integerp si) (or (not has-x) (and (>= x (- x0 4.0)) (<= x (+ x1 4.0)))))
-                  (let* ((u (if has-x (od--clamp (/ (- (float x) x0) (max 1.0 (- x1 x0))) 0.0 1.0)
-                              (od--clamp (/ (float x) fw) 0.0 1.0)))
-                         (t0 (omnidiff-dual--curve-weight u))
-                         (yt (+ (* (- 1.0 t0) yL0) (* t0 yR0))) (yb (+ (* (- 1.0 t0) yL1) (* t0 yR1)))
-                         (lo (min yt yb)) (hi (max yt yb))
-                         (yed (cond ((< y lo) (- lo y)) ((> y hi) (- y hi)) (t 0.0)))
-                         (edist (omnidiff-dual--curve-distance x y (or x0 0.0) (or x1 fw)
-                                                             (if (< y lo) yL0 yL1) (if (< y lo) yR0 yR1) yed))
-                         (edist (if has-x (max edist (- x0 x) (- x x1)) edist)))
-                    (when (<= edist 4.0)
-                      (let ((dist (abs (- y (* 0.5 (+ yt yb))))) (span (abs (- yb yt))))
-                        (when (or (null best-si)
-                                  (< edist best-edist)
-                                  (and (= edist best-edist)
-                                       (or (< dist best-dist)
-                                           (and (= dist best-dist) (< span best-span)))))
-                          (setq best-si si best-edist edist best-dist dist best-span span))))))))
-            (when-let* ((stop (and best-si (nth (1- best-si) stops)))) (omnidiff-dual--goto-stop s stop t))))))))
-(defconst od--lm-map (omnidiff-dual--make-keymap '(([mouse-1] . omnidiff-dual--link-map-click))))
+  (let* ((st (event-start event))
+         (win (posn-window st))
+         (buf (and (window-live-p win) (window-buffer win))))
+    (when-let* ((_ (buffer-live-p buf))
+                (s (with-current-buffer buf omnidiff-dual--session))
+                (_ (memq s omnidiff-dual--sessions))
+                (xy (posn-object-x-y st))
+                (x (car-safe xy))
+                (y (cdr-safe xy))
+                (_ (and (numberp x) (numberp y)))
+                (lm (omnidiff-dual--session-linkmap s))
+                (best-si (omnidiff-linkmap-hit-test
+                          (omnidiff-linkmap--state-hitboxes lm)
+                          (omnidiff-linkmap--state-width lm)
+                          x y))
+                (stop (omnidiff-dual--nth-stop s best-si)))
+      (omnidiff-dual--goto-stop s stop t))))
+
+(defconst omnidiff-dual--link-map-keymap
+  (omnidiff-dual--make-keymap '(([mouse-1] . omnidiff-dual--link-map-click)))
+  "Keymap making link-map SVG ribbons clickable.")
+
 (defun omnidiff-dual--teardown-bridge (session)
-  (omnidiff-dual--cancel-timer session 'link)
-  (od--ws session (bridge-win bridge-buf link-map-cache-key link-map-hitboxes link-map-w link-map-h)
-    (let ((bw bridge-win) (bb bridge-buf))
-      (setf bridge-win nil bridge-buf nil link-map-cache-key nil link-map-hitboxes nil link-map-w 0 link-map-h 0)
-      (when (window-live-p bw) (ignore-errors (set-window-dedicated-p bw nil)) (unless (one-window-p t (window-frame bw)) (ignore-errors (delete-window bw))))
-      (when (buffer-live-p bb) (kill-buffer bb)))))
-(defsubst od--vis-y (vis edge lh)
-  (if (eq edge 'top) (if (>= (length vis) 5) (- (nth 1 vis) (or (nth 2 vis) 0)) (nth 1 vis))
-    (if (>= (length vis) 5) (+ (nth 1 vis) (nth 4 vis) (or (nth 3 vis) 0)) (+ (nth 1 vis) lh))))
+  "Tear down SESSION's center link-map bridge window, buffer, and caches."
+  (omnidiff-linkmap-teardown-state (omnidiff-dual--session-linkmap session)))
+
 (defun omnidiff-dual--measure-pane-geometry (pane bridge-top)
   "Measure visible pixel geometry for PANE relative to BRIDGE-TOP."
-  (od--wp pane (buf win (starts line-starts))
-    (when (and (buffer-live-p buf) (window-live-p win) starts (> (length starts) 0))
-      (od--ww buf
-        (let* ((pmax (point-max)) (slen (length starts)) (n (omnidiff-dual--logical-line-count buf starts))
-               (hh (or (window-header-line-height win) 0)) (y-off (- (nth 1 (window-body-pixel-edges win)) bridge-top hh))
-               (wh (max 1 (window-body-height win t))) (ws (od--clamp (window-start win) (point-min) pmax))
-               (we (od--clamp (or (window-end win) pmax) ws pmax)) (safe (<= (aref starts (1- slen)) pmax))
-               (trow (if safe (od--find-row starts ws) (max 0 (1- (line-number-at-pos ws t)))))
-               (bpos (if (> we ws) (1- we) ws)) (brow (if safe (od--find-row starts bpos) (max trow (1- (line-number-at-pos bpos t)))))
-               (wlh (ignore-errors (window-line-height 0 win)))
-               (lh (max 1 (or (when (and (consp wlh) (integerp (car wlh)) (> (car wlh) 0)) (car wlh)) (frame-char-height (window-frame win)) 16)))
-               (vws (pos-visible-in-window-p ws win t)) (ty (if (consp vws) (od--vis-y vws 'top lh) (- hh (or (window-vscroll win t) 0))))
-               (br (min (max 0 (1- n)) brow)) (bvis (pos-visible-in-window-p (if (and safe (< br slen)) (aref starts br) bpos) win t))
-               (by (if (consp bvis) (od--vis-y bvis 'bot lh) (+ hh wh))))
-          (list :buf buf :win win :starts starts :starts-len slen :safe-starts safe :num-lines n :pmax pmax
-                :y-off y-off :win-h wh :ws ws :we we :top-row trow :bot-row brow :top-y ty :bot-y-end by :line-h lh))))))
-(defun omnidiff-dual--link-row-y (geom row edge)
-  "Project 0-based ROW on EDGE (`top' or `bot') to pixel Y using GEOM."
-  (od--pl geom ((n num-lines) (yo y-off) (tr top-row) (br bot-row) (ty top-y) (by bot-y-end) (lh line-h) win (st starts) (slen starts-len) (safe safe-starts) pmax ws)
-    (cl-flet ((off (b) (if (eq edge 'bot) (+ b lh) b)))
-      (cond
-       ((<= n 0) yo)
-       ((< row tr) (off (+ yo (- ty (* (min 250 (- tr row)) lh)))))
-       ((> row br) (off (+ yo (+ by (* (min 250 (- row (1+ br))) lh)))))
-       (t (let* ((r (od--clamp row 0 (1- n))) (pos (if (and safe (< r slen)) (aref st r) (min pmax ws))) (vis (pos-visible-in-window-p pos win t)))
-            (if (null vis)
-                (off (+ yo (if (< pos ws) (- ty (* (min 250 (max 1 (- tr r))) lh)) (+ by (* (min 250 (max 0 (- r br))) lh)))))
-              (let ((rtop (+ yo (od--vis-y vis 'top lh))))
-                (if (eq edge 'top) rtop
-                  (let ((nv (when (and (< (1+ r) n) safe (< (1+ r) slen)) (pos-visible-in-window-p (aref st (1+ r)) win t))))
-                    (if (consp nv) (+ yo (od--vis-y nv 'top lh))
-                      (let* ((ep (if (and safe (< (1+ r) slen)) (max pos (1- (aref st (1+ r)))) pmax))
-                             (ev (when (> ep pos) (pos-visible-in-window-p ep win t))))
-                        (cond ((consp ev) (+ yo (od--vis-y ev 'bot lh)))
-                              ((>= (length vis) 5) (+ yo (od--vis-y vis 'bot lh)))
-                              (t (+ rtop lh)))))))))))))))
-(defun omnidiff-dual--fold-banner-y (geom r0 r1 beg end)
-  "Return `(Y0 . Y1)' pixel span for fold banner R0..R1 (BEG..END) in GEOM."
-  (od--pl geom (win (yo y-off) (lh line-h) (tr top-row) (br bot-row))
-    (if (display-graphic-p)
-        (let ((vbeg (pos-visible-in-window-p beg win t))
-              (vend (pos-visible-in-window-p end win t)))
-          (when (or (consp vbeg) (consp vend))
-            (let* ((y0 (+ yo (od--vis-y (or (and (consp vbeg) vbeg) vend) 'top lh)))
-                   (y1 (max (+ y0 1.0) (+ yo (od--vis-y (or (and (consp vend) vend) vbeg) 'bot lh)))))
-              (cons y0 y1))))
-      (when (and (<= tr (1- r1)) (>= br r0))
-        (let ((y0 (omnidiff-dual--link-row-y geom r0 'top)))
-          (cons y0 (+ y0 lh)))))))
+  (let ((buf (omnidiff-dual--pane-buf pane))
+        (starts (omnidiff-dual--pane-line-starts pane)))
+    (omnidiff-linkmap-measure-pane-geom
+     buf
+     (omnidiff-dual--pane-win pane)
+     starts
+     (omnidiff-dual--logical-line-count buf starts)
+     (and (buffer-live-p buf)
+          (let ((s (buffer-local-value 'omnidiff-dual--session buf)))
+            (and (omnidiff-dual--session-p s)
+                 (omnidiff-dual--session-fold-unchanged s))))
+     bridge-top
+     #'omnidiff-dual--fold-overlay-at)))
+
+(defun omnidiff-dual--pane-tick-ok-p (pane)
+  "Return non-nil when PANE's cached `line-starts' tick is unset or current."
+  (let ((tk (omnidiff-dual--pane-lines-tick pane)))
+    (or (null tk)
+        (omnidiff-dual--starts-ok-p
+         (omnidiff-dual--pane-buf pane)
+         (omnidiff-dual--pane-line-starts pane)
+         tk))))
+
 (defun omnidiff-dual--update-link-map (session &optional force)
   "Redraw SESSION's center SVG link map and outer line numbers if needed."
-  (when (and (omnidiff-dual--session-p session) (memq session omnidiff-dual--sessions) (not (od--s session tearing-down-p)))
-    (od--ws session (bridge-win bridge-buf before-pane after-pane link-blocks alignment fold-unchanged fold-rev
-                     link-map-cache-key link-map-hitboxes link-map-w link-map-h right-lineno-cache)
-      (od--wp after-pane ((ab buf) (awin win) (starts line-starts) (tick lines-tick))
-        (if (not (and (od--lm-active-p session) (eq omnidiff-dual-link-map-line-numbers 'outer)
-                      (buffer-live-p ab) (window-live-p awin) (eq (window-buffer awin) ab)))
-            (when (and (buffer-live-p ab) right-lineno-cache) (od--clear-ovs ab 'right-lineno) (setf right-lineno-cache nil))
-          (with-current-buffer ab
-            (let* ((tot (max 1 (if (od--starts-ok-p ab starts tick) (omnidiff-dual--logical-line-count ab starts) (line-number-at-pos (point-max) t))))
-                   (dig (max 2 (length (number-to-string tot)))) (mw (+ dig 2)) (cm (window-margins awin))
-                   (ws (window-start awin)) (we (or (window-end awin) (point-max))) (cln (line-number-at-pos (window-point awin) t))
-                   (key (list ab ws we cln (buffer-chars-modified-tick ab) fold-rev mw)))
-              (unless (and (null (car-safe cm)) (eql (cdr-safe cm) mw)) (set-window-margins awin nil mw))
-              (unless (equal key right-lineno-cache)
-                (od--clear-ovs ab 'right-lineno)
-                (save-excursion
-                  (let* ((fmt (format " %%%dd " dig)) (pmax (point-max)) (lim (min pmax (max ws we)))
-                         (enl (and (> pmax (point-min)) (eq (char-before pmax) ?\n))))
-                    (goto-char (od--clamp ws (point-min) pmax)) (beginning-of-line)
-                    (cl-loop with ln = (line-number-at-pos (point) t) while (<= (point) lim) for pos = (point)
-                             until (and enl (= pos pmax)) do
-                             (od--ov ab pos pos 'right-lineno 3 'before-string
-                                     (propertize " " 'display (list '(margin right-margin) (propertize (format fmt ln) 'face (if (= ln cln) 'line-number-current-line 'line-number)))))
-                             (if-let* ((fov (omnidiff-dual--fold-overlay-at pos)) (af (min pmax (1+ (overlay-end fov)))))
-                                 (if (<= af pos) (cl-return) (goto-char af) (beginning-of-line) (setq ln (line-number-at-pos (point) t)))
-                               (if (or (/= (forward-line 1) 0) (<= (point) pos)) (cl-return) (setq ln (1+ ln)))))))
-                (setf right-lineno-cache key))))))
-      (when (and (od--lm-active-p session) (omnidiff-dual--dual-visible-p session) (window-live-p bridge-win) (buffer-live-p bridge-buf) (eq (window-buffer bridge-win) bridge-buf))
-        (let* ((bww (od--p before-pane win)) (aww (od--p after-pane win))
-               (stop-index (plist-get (od--s session sync-cache) :focus-index))
-               (m (omnidiff-dual--link-map-bridge-metrics bridge-win)) (w (nth 0 m)) (h (nth 1 m)) (btop (nth 2 m))
-               (key (list w h (window-start bww) (window-vscroll bww t) (nth 1 (window-body-pixel-edges bww))
-                          (window-start aww) (window-vscroll aww t) (nth 1 (window-body-pixel-edges aww)) btop
-                          (buffer-chars-modified-tick (od--p before-pane buf)) (buffer-chars-modified-tick (od--p after-pane buf))
-                          fold-unchanged fold-rev stop-index (omnidiff-theme-revision) omnidiff-dual-link-map-show-moves link-blocks)))
-          (when (or force (not (equal key link-map-cache-key)))
-            (when-let* ((bg (omnidiff-dual--measure-pane-geometry before-pane btop)) (ag (omnidiff-dual--measure-pane-geometry after-pane btop)))
-              (let* ((colors (omnidiff-theme-semantic-colors)) (cx (* 0.5 w)) (bg-main (or (plist-get colors :bg-main) "#ffffff"))
-                     (bt (plist-get bg :top-row)) (bb (plist-get bg :bot-row)) (at (plist-get ag :top-row)) (ab (plist-get ag :bot-row))
-                     (ports (make-hash-table :test #'equal))
-                     bfolds afolds fl ml el aml al hits)
-                (cl-flet ((sy (g r0 r1)
-                            (let ((n (plist-get g :num-lines)))
-                              (if (< r0 r1)
-                                  (let* ((s0 (od--clamp r0 0 (max 0 (1- n)))) (s1 (od--clamp (1- r1) s0 (max 0 (1- n)))) (y0 (omnidiff-dual--link-row-y g s0 'top)))
-                                    (cons y0 (max y0 (omnidiff-dual--link-row-y g s1 'bot))))
-                                (let ((y (cond ((<= n 0) (plist-get g :y-off)) ((< r0 n) (omnidiff-dual--link-row-y g r0 'top)) (t (omnidiff-dual--link-row-y g (1- n) 'bot))))) (cons y y)))))
-                          (cv (yL yR) (format "M 0 %.1f C %.1f %.1f %.1f %.1f %d %.1f" yL cx yL cx yR w yR))
-                          (st-p (d strk sw sop) (format "<path d=\"%s\" fill=\"none\" stroke=\"%s\" stroke-width=\"%s\" stroke-opacity=\"%s\"/>" d strk sw sop))
-                          (pane-folds (pane g)
-                            (when fold-unchanged
-                              (od--pl g (buf win (st starts) (slen starts-len) (safe safe-starts) ws we)
-                                (when (and (buffer-live-p buf) (window-live-p win) safe (> slen 0)
-                                           (let ((tk (od--p pane lines-tick))) (or (null tk) (od--starts-ok-p buf st tk))))
-                                  (let (res)
-                                    (od--ww buf
-                                      (dolist (ov (overlays-in (max (point-min) (1- ws)) (min (point-max) (1+ we))))
-                                        (when (and (overlay-get ov 'omnidiff-dual-ov) (eq (overlay-get ov 'omnidiff-dual-kind) 'fold))
-                                          (let* ((beg (overlay-start ov)) (end (overlay-end ov))
-                                                 (r0 (od--find-row st beg)) (r1 (1+ (od--find-row st end))))
-                                            (when-let* ((ys (omnidiff-dual--fold-banner-y g r0 r1 beg end)))
-                                              (let ((y0 (car ys)) (y1 (cdr ys)))
-                                                (when (and (>= y1 -2.0) (<= y0 (+ h 2.0))) (push (list r0 r1 y0 y1) res))))))))
-                                    (sort res (lambda (x y) (< (car x) (car y)))))))))
-                          (fold-snap (folds r0 r1)
-                            (when (and folds (< r0 r1))
-                              (cl-loop for (fr0 fr1 fy0 fy1) in folds
-                                       when (and (<= fr0 r0) (<= r1 fr1))
-                                       return (let ((ym (* 0.5 (+ fy0 fy1)))) (cons ym ym))))))
-                  (setq bfolds (pane-folds before-pane bg) afolds (pane-folds after-pane ag))
-                  (when (and bfolds afolds)
-                    (let ((used (make-hash-table :test #'eq))
-                          (fbg (or (plist-get colors :bg-chrome) "#262636"))
-                          (fbrd (or (plist-get colors :border) "#4d4e5b"))
-                          (fdot (or (plist-get colors :fg-dim) "#8c959f")))
-                      (dolist (bf bfolds)
-                        (pcase-let* ((`(,br0 ,br1 ,by0 ,by1) bf)
-                                     (m0 (if alignment (omnidiff-engine-map-row alignment 'before br0) br0))
-                                     (m1 (if alignment (omnidiff-engine-map-row alignment 'before (max br0 (1- br1))) (max br0 (1- br1))))
-                                     (lo (min m0 m1)) (hi (max m0 m1))
-                                     (af (cl-find-if (lambda (f) (and (not (gethash f used)) (<= lo (1- (nth 1 f))) (<= (nth 0 f) hi))) afolds)))
-                          (when af
-                            (puthash af t used)
-                            (pcase-let* ((`(,_ ,_ ,ay0 ,ay1) af)
-                                         (yL0s (+ by0 0.5)) (yL1s (max yL0s (- by1 0.5)))
-                                         (yR0s (+ ay0 0.5)) (yR1s (max yR0s (- ay1 0.5)))
-                                         (yLm (* 0.5 (+ yL0s yL1s))) (yRm (* 0.5 (+ yR0s yR1s)))
-                                         (td (cv yL0s yR0s)) (bd (cv yL1s yR1s))
-                                         (fd (format "%s L %d %.1f C %.1f %.1f %.1f %.1f 0 %.1f Z" td w yR1s cx yR1s cx yL1s yL1s))
-                                         (dots (cl-loop for dx in '(-6.0 0.0 6.0)
-                                                        for x = (+ cx dx)
-                                                        for u = (od--clamp (/ x (float (max 1 w))) 0.0 1.0)
-                                                        for t0 = (omnidiff-dual--curve-weight u)
-                                                        for ym = (+ (* (- 1.0 t0) yLm) (* t0 yRm))
-                                                        concat (format "<circle cx=\"%.1f\" cy=\"%.1f\" r=\"1.1\" fill=\"%s\"/>" x ym fdot))))
-                              (push (concat (format "<path d=\"%s\" fill=\"%s\" fill-opacity=\"0.72\"/>" fd fbg)
-                                            (format "<path d=\"%s\" fill=\"none\" stroke=\"%s\" stroke-width=\"1\" stroke-dasharray=\"2 2\" stroke-opacity=\"0.65\"/>" td fbrd)
-                                            (format "<path d=\"%s\" fill=\"none\" stroke=\"%s\" stroke-width=\"1\" stroke-dasharray=\"2 2\" stroke-opacity=\"0.65\"/>" bd fbrd)
-                                            dots)
-                                    fl)))))))
-                  ;; Give the active move first choice of a visible arrow slot.
-                  (dolist (blk (if-let* ((focus (and stop-index (cl-find stop-index link-blocks :key #'omnidiff-dual--link-block-stop-index)))
-                                         (_ (eq (od--lb focus op) 'move)))
-                                   (cons focus (remq focus link-blocks)) link-blocks))
-                    (od--wlb blk (op b0 b1 a0 a1 (idx stop-index) (bstops stops) (inl inline-p) (btp b-touched-p) (atp a-touched-p))
-                      (when (or omnidiff-dual-link-map-show-moves (not (eq op 'move)))
-                        (if (eq op 'move)
-                            (let ((b-snap (fold-snap bfolds b0 b1)) (a-snap (fold-snap afolds a0 a1)))
-                              (when (or b-snap a-snap
-                                        (not (or (and (< b1 bt) (< a1 at)) (and (> b0 (1+ bb)) (> a0 (1+ ab))))))
-                                (pcase-let* ((`(,yL0 . ,yL1) (or b-snap (sy bg b0 b1))) (`(,yR0 . ,yR1) (or a-snap (sy ag a0 a1)))
-                                             (l-on (and (>= yL1 -2.0) (<= yL0 (+ h 2.0))))
-                                             (r-on (and (>= yR1 -2.0) (<= yR0 (+ h 2.0))))
-                                             (yLm (if l-on (od--clamp (* 0.5 (+ (max 0.0 yL0) (min (float h) yL1))) 0.0 (float h)) (* 0.5 (+ yL0 yL1))))
-                                             (yRm (if r-on (od--clamp (* 0.5 (+ (max 0.0 yR0) (min (float h) yR1))) 0.0 (float h)) (* 0.5 (+ yR0 yR1)))))
-                                  (when (or l-on r-on)
-                                    (let* ((m-lit (omnidiff-dual--link-block-active-substop blk stop-index))
-                                           (pair (od--lcols 'move colors))
-                                           (vivid (or (plist-get colors (nth 2 (assq 'move od--op-meta))) (cdr pair)))
-                                           (strk (if m-lit vivid (cdr pair))) (sw (if m-lit "1.8" "1.1")) (sop (if m-lit "0.92" "0.28")))
-                                      (if (and l-on r-on)
-                                          (let* ((yL0s (+ yL0 0.5)) (yL1s (if (> yL1 yL0) (max yL0s (- yL1 0.5)) yL0s))
-                                                 (yR0s (+ yR0 0.5)) (yR1s (if (> yR1 yR0) (max yR0s (- yR1 0.5)) yR0s))
-                                                 (halo (if (and m-lit (or (> yL1s yL0s) (> yR1s yR0s)))
-                                                           (let ((td (cv yL0s yR0s)))
-                                                             (format "<path d=\"%s L %d %.1f C %.1f %.1f %.1f %.1f 0 %.1f Z\" fill=\"%s\" fill-opacity=\"0.16\"/>"
-                                                                     td w yR1s cx yR1s cx yL1s yL1s strk))
-                                                         ""))
-                                                 (arc (format "<path d=\"%s\" fill=\"none\" stroke=\"%s\" stroke-width=\"%s\" stroke-dasharray=\"4 3\" stroke-opacity=\"%s\"/>"
-                                                              (cv yLm yRm) strk sw sop))
-                                                 (tx1 (max 0.0 (- w 1.5))) (tx0 (max 0.0 (- w 6.5)))
-                                                 (chev (format "<polygon points=\"%.1f,%.1f %.1f,%.1f %.1f,%.1f\" fill=\"%s\" fill-opacity=\"%s\"/>"
-                                                               tx1 yRm tx0 (- yRm 3.0) tx0 (+ yRm 3.0) strk (if m-lit "0.92" "0.45")))
-                                                 (e (cons (concat halo arc chev) (when (integerp idx) (list (list yLm yLm yRm yRm idx))))))
-                                            (if m-lit (push e aml) (push e ml)))
-                                        (let* ((up-p (< (if l-on yRm yLm) 0.0)))
-                                          (when-let* ((yp (omnidiff-dual--portal-y ports l-on up-p h))
-                                               (xp (if l-on (max 0.0 (- w 7.0)) (min (float w) 7.0)))
-                                               (cxp (if l-on (* 0.5 xp) (* 0.5 (+ xp w))))
-                                               (cd (if l-on (format "M 0 %.1f C %.1f %.1f %.1f %.1f %.1f %.1f" yLm cxp yLm cxp yp xp yp)
-                                                     (format "M %.1f %.1f C %.1f %.1f %.1f %.1f %d %.1f" xp yp cxp yp cxp yRm w yRm)))
-                                               (arc (format "<path d=\"%s\" fill=\"none\" stroke=\"%s\" stroke-width=\"%s\" stroke-dasharray=\"4 3\" stroke-opacity=\"%s\"/>"
-                                                            cd strk sw sop))
-                                               (pts (if up-p (format "%.1f,%.1f %.1f,%.1f %.1f,%.1f" xp (- yp 4.0) (- xp 4.0) (+ yp 3.0) (+ xp 4.0) (+ yp 3.0))
-                                                      (format "%.1f,%.1f %.1f,%.1f %.1f,%.1f" xp (+ yp 4.0) (- xp 4.0) (- yp 3.0) (+ xp 4.0) (- yp 3.0))))
-                                               (badge (format "<polygon points=\"%s\" fill=\"%s\" fill-opacity=\"%s\"/>" pts strk (if m-lit "0.95" "0.60")))
-                                               (lbl (if (and m-lit (>= w 40))
-                                                        (let* ((txt (format "%sL%d" (if up-p "↑" "↓") (1+ (if l-on a0 b0))))
-                                                               (tx (if l-on (- xp 6.0) (+ xp 6.0))) (anc (if l-on "end" "start")))
-                                                          (format "<text x=\"%.1f\" y=\"%.1f\" text-anchor=\"%s\" font-size=\"9\" font-family=\"sans-serif\" fill=\"%s\" fill-opacity=\"0.95\">%s</text>"
-                                                                  tx (+ yp 3.0) anc strk txt))
-                                                      ""))
-                                               (hb (when (integerp idx)
-                                                     (list (if l-on (list yLm yLm (- yp 5.0) (+ yp 5.0) idx 0.0 xp)
-                                                             (list (- yp 5.0) (+ yp 5.0) yRm yRm idx xp (float w)))
-                                                           (list (- yp 6.0) (+ yp 6.0) (- yp 6.0) (+ yp 6.0) idx
-                                                                 (max 0.0 (- xp 6.0)) (min (float w) (+ xp 6.0))))))
-                                               (e (cons (concat arc badge lbl) hb)))
-                                            (if m-lit (push e aml) (push e ml))))))))))
-                          (when (not (or (and (< b1 bt) (not (and (= b0 b1) (= b0 bt))) (< a1 at) (not (and (= a0 a1) (= a0 at))))
-                                         (and (> b0 (1+ bb)) (> a0 (1+ ab)))))
-                            (pcase-let* ((`(,yL0 . ,yL1) (sy bg b0 b1)) (`(,yR0 . ,yR1) (sy ag a0 a1)))
-                              (unless (or (< (max yL1 yR1) -2) (> (min yL0 yR0) (+ h 2)))
-                                (let* ((sub (omnidiff-dual--link-block-active-substop blk stop-index)) (ap (and sub t))
-                                       (pair (od--lcols op colors)) (vivid (or (plist-get colors (nth 2 (assq op od--op-meta))) (cdr pair)))
-                                       (strk (if ap vivid (cdr pair)))
-                                       (yL0s (+ yL0 0.5)) (yL1s (if (> yL1 yL0) (max yL0s (- yL1 0.5)) yL0s))
-                                       (yR0s (+ yR0 0.5)) (yR1s (if (> yR1 yR0) (max yR0s (- yR1 0.5)) yR0s))
-                                       (yLm (* 0.5 (+ yL0 yL1))) (yRm (* 0.5 (+ yR0 yR1)))
-                                       (hbs (if (> (length bstops) 1)
-                                                (cl-loop for (sidx sb0 sb1 sa0 sa1) in bstops when (integerp sidx)
-                                                         collect (pcase-let* ((`(,sL0 . ,sL1) (sy bg sb0 sb1)) (`(,sR0 . ,sR1) (sy ag sa0 sa1)))
-                                                                   (if inl (list (* 0.5 (+ sL0 sL1)) (* 0.5 (+ sL0 sL1)) (* 0.5 (+ sR0 sR1)) (* 0.5 (+ sR0 sR1)) sidx)
-                                                                     (let* ((sL0s (+ sL0 0.5)) (sL1s (if (> sL1 sL0) (max sL0s (- sL1 0.5)) sL0s))
-                                                                            (sR0s (+ sR0 0.5)) (sR1s (if (> sR1 sR0) (max sR0s (- sR1 0.5)) sR0s)))
-                                                                       (list sL0s sL1s sR0s sR1s sidx)))))
-                                              (when (integerp idx) (list (if inl (list yLm yLm yRm yRm idx) (list yL0s yL1s yR0s yR1s idx))))))
-                                       (svg-s
-                                        (if inl
-                                            (let ((sw (if ap "2.1" "1.35")) (sop (if ap "1" "0.58")) (rx (max 3 (- w 3))))
-                                              (cl-flet ((dot (cxp cyp touched)
-                                                          (if touched
-                                                              (format "<circle cx=\"%d\" cy=\"%.1f\" r=\"%s\" fill=\"%s\" fill-opacity=\"%s\"/>"
-                                                                      cxp cyp (if ap "2.7" "2.1") strk (if ap "1" "0.78"))
-                                                            (format "<circle cx=\"%d\" cy=\"%.1f\" r=\"%s\" fill=\"%s\" stroke=\"%s\" stroke-width=\"%s\" stroke-opacity=\"%s\"/>"
-                                                                    cxp cyp (if ap "2.3" "1.8") bg-main strk (if ap "1.5" "1.2") (if ap "1" "0.75")))))
-                                                (concat (st-p (cv yLm yRm) strk sw sop) (dot 3 yLm btp) (dot rx yRm atp))))
-                                          (let* ((fop (if ap "0.88" "0.34"))
-                                                 (sw (if ap "1.6" "1")) (sop (if ap "0.98" "0.50")) (td (cv yL0s yR0s))
-                                                 (fd (format "%s L %d %.1f C %.1f %.1f %.1f %.1f 0 %.1f Z" td w yR1s cx yR1s cx yL1s yL1s))
-                                                 (base (concat (format "<path d=\"%s\" fill=\"%s\" fill-opacity=\"%s\"/>" fd (car pair) fop)
-                                                               (st-p td strk sw sop)
-                                                               (if (and (= yL0s yL1s) (= yR0s yR1s)) "" (st-p (cv yL1s yR1s) strk sw sop))))
-                                                 (core (if (and ap (> (length bstops) 1))
-                                                           (pcase-let* ((`(,_ ,sb0 ,sb1 ,sa0 ,sa1) sub)
-                                                                        (`(,sL0 . ,sL1) (sy bg sb0 sb1)) (`(,sR0 . ,sR1) (sy ag sa0 sa1))
-                                                                        (sL0s (+ sL0 0.5)) (sL1s (if (> sL1 sL0) (max sL0s (- sL1 0.5)) sL0s))
-                                                                        (sR0s (+ sR0 0.5)) (sR1s (if (> sR1 sR0) (max sR0s (- sR1 0.5)) sR0s))
-                                                                        (std (cv sL0s sR0s))
-                                                                        (sfd (format "%s L %d %.1f C %.1f %.1f %.1f %.1f 0 %.1f Z" std w sR1s cx sR1s cx sL1s sL1s)))
-                                                             (concat (format "<path d=\"%s\" fill=\"%s\" fill-opacity=\"0.26\"/>" sfd vivid)
-                                                                     (st-p std vivid "1.4" "0.95")
-                                                                     (if (and (= sL0s sL1s) (= sR0s sR1s)) "" (st-p (cv sL1s sR1s) vivid "1.4" "0.95"))))
-                                                         ""))
-                                                 (brkts (let ((bw (if ap 3.0 2.2)) (bop (if ap "1" "0.68")) (tk (if ap 5.0 4.0)) (wk (if ap 6.0 5.0)))
-                                                         (cl-flet ((side-brkt (left-p touched r0 r1 y0s y1s)
-                                                                     (cond
-                                                                      ((and touched (< r0 r1))
-                                                                       (let ((px (if left-p "0" (format "%.1f" (max 0.0 (- w bw)))))
-                                                                             (tx (if left-p "0" (format "%.1f" (max 0.0 (- w tk)))))
-                                                                             (bh (max 1.2 (- y1s y0s))))
-                                                                         (concat (format "<rect x=\"%s\" y=\"%.1f\" width=\"%.1f\" height=\"%.1f\" fill=\"%s\" fill-opacity=\"%s\"/>" px y0s bw bh strk bop)
-                                                                                 (format "<rect x=\"%s\" y=\"%.1f\" width=\"%.1f\" height=\"1.2\" fill=\"%s\" fill-opacity=\"%s\"/>" tx y0s tk strk bop)
-                                                                                 (format "<rect x=\"%s\" y=\"%.1f\" width=\"%.1f\" height=\"1.2\" fill=\"%s\" fill-opacity=\"%s\"/>" tx (max y0s (- y1s 1.2)) tk strk bop))))
-                                                                      ((= r0 r1)
-                                                                       (let ((wx (if left-p "0" (format "%.1f" (max 0.0 (- w wk))))))
-                                                                         (format "<rect x=\"%s\" y=\"%.1f\" width=\"%.1f\" height=\"1.6\" fill=\"%s\" fill-opacity=\"%s\"/>" wx (- y0s 0.8) wk strk bop)))
-                                                                      (t ""))))
-                                                           (concat (side-brkt t btp b0 b1 yL0s yL1s) (side-brkt nil atp a0 a1 yR0s yR1s))))))
-                                            (concat base core brkts))))
-                                       (e (cons svg-s hbs)))
-                                  (if ap (push e al) (push e el)))))))))))
-                (let* ((ord (nconc (nreverse ml) (nreverse el) (nreverse aml) (nreverse al)))
-                       (body (concat (apply #'concat (nreverse fl)) (mapconcat #'car ord "")))
-                       (svg (format "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%d\" height=\"%d\" viewBox=\"0 0 %d %d\"><rect x=\"0\" y=\"0\" width=\"%d\" height=\"%d\" fill=\"%s\"/>%s</svg>"
-                                    w h w h w h bg-main body))
-                       (img (omnidiff-dual--link-map-create-svg-image svg)))
-                  (dolist (e ord) (dolist (hb (cdr e)) (push hb hits)))
-                  (with-current-buffer bridge-buf
-                    (let ((inhibit-read-only t) (inhibit-modification-hooks t))
-                      (erase-buffer) (insert (propertize " " 'display img 'keymap od--lm-map 'help-echo "Click a ribbon to jump to that change")) (goto-char (point-min))))
-                  (set-window-start bridge-win 1 t) (setf link-map-cache-key key link-map-hitboxes hits link-map-w w link-map-h h))))))))))
-(defun omnidiff-dual--schedule-link-map-update (session &optional delay)
-  (when (and (omnidiff-dual--session-p session) (memq session omnidiff-dual--sessions) (not (od--s session tearing-down-p)) (od--lm-active-p session) (null (od--s session link-map-timer)))
-    (setf (od--s session link-map-timer)
-          (run-with-timer (or delay 0) nil (lambda (s) (when (omnidiff-dual--session-p s) (setf (od--s s link-map-timer) nil) (omnidiff-dual--update-link-map s))) session))))
-(defun omnidiff-dual--on-window-event (win &optional _new-start)
-  (when-let* ((_ (window-live-p win)) (s (with-current-buffer (window-buffer win) (omnidiff-dual-active-session))))
-    (when (and (not (od--s s tearing-down-p)) (od--lm-active-p s)) (omnidiff-dual--schedule-link-map-update s 0))))
-(defun omnidiff-dual--on-pre-redisplay (win)
-  (when-let* ((s (omnidiff-dual-active-session)) (_ (and (window-live-p win) (not (od--s s tearing-down-p)) (od--lm-active-p s) (null (od--s s link-map-timer))))
-              (idx (cond ((eq win (omnidiff-dual--side-win s 'before)) 2) ((eq win (omnidiff-dual--side-win s 'after)) 5))))
-    (let ((key (od--s s link-map-cache-key)))
-      (when (or (null key) (not (eql (window-start win) (nth idx key))) (not (eql (window-vscroll win t) (nth (1+ idx) key))))
-        (omnidiff-dual--schedule-link-map-update s 0.016)))))
+  (when (and (omnidiff-dual--session-p session)
+             (memq session omnidiff-dual--sessions)
+             (not (omnidiff-dual--session-tearing-down-p session)))
+    (let* ((lm (omnidiff-dual--session-linkmap session))
+           (bp (omnidiff-dual--session-before-pane session))
+           (ap (omnidiff-dual--session-after-pane session))
+           (ab (omnidiff-dual--pane-buf ap))
+           (awin (omnidiff-dual--pane-win ap))
+           (starts (omnidiff-dual--pane-line-starts ap))
+           (tick (omnidiff-dual--pane-lines-tick ap))
+           (fold-unchanged (omnidiff-dual--session-fold-unchanged session))
+           (fold-rev (omnidiff-dual--session-fold-rev session))
+           (active (omnidiff-dual--link-map-active-p session)))
+      (if (not (and active (eq omnidiff-dual-link-map-line-numbers 'outer)
+                    (buffer-live-p ab) (window-live-p awin)
+                    (eq (window-buffer awin) ab)))
+          (when (and (buffer-live-p ab) (omnidiff-dual--pane-right-lineno-cache ap))
+            (omnidiff-dual--clear-right-lineno session ab))
+        (let* ((pmax (with-current-buffer ab (point-max)))
+               (ok (omnidiff-dual--starts-ok-p ab starts tick pmax))
+               (tot (if ok
+                        (omnidiff-dual--logical-line-count ab starts)
+                      (with-current-buffer ab (line-number-at-pos pmax t)))))
+          (setf (omnidiff-dual--pane-right-lineno-cache ap)
+                (omnidiff-linkmap-sync-right-lineno
+                 (omnidiff-dual--pane-right-lineno-cache ap)
+                 ab awin starts ok tot fold-unchanged fold-rev
+                 #'omnidiff-dual--fold-overlay-at))))
+      (let ((bwin (omnidiff-linkmap--state-bridge-win lm))
+            (bbuf (omnidiff-linkmap--state-bridge-buf lm)))
+        (when (and active (omnidiff-dual--dual-visible-p session)
+                   (window-live-p bwin) (buffer-live-p bbuf)
+                   (eq (window-buffer bwin) bbuf))
+          (omnidiff-linkmap-update-bridge
+           lm
+           (omnidiff-dual--pane-win bp) awin
+           (omnidiff-dual--pane-buf bp) ab
+           (omnidiff-dual--session-alignment session)
+           fold-unchanged fold-rev
+           (plist-get (omnidiff-dual--session-sync-cache session) :focus-index)
+           omnidiff-dual-link-map-show-moves
+           omnidiff-dual--link-map-keymap
+           #'omnidiff-dual--measure-pane-geometry
+           bp ap
+           (omnidiff-dual--pane-tick-ok-p bp)
+           (omnidiff-dual--pane-tick-ok-p ap)
+           force))))))
 
-;;; Layout & window management
-(defun omnidiff-dual--dual-visible-p (session) "Return non-nil when both panes of SESSION are visible."
-  (od--ws session ((bp before-pane) (ap after-pane))
-    (let ((bw (od--p bp win)) (aw (od--p ap win)) (bb (od--p bp buf)) (ab (od--p ap buf)))
-      (and (window-live-p bw) (window-live-p aw) (not (eq bw aw)) (buffer-live-p bb) (buffer-live-p ab) (eq (window-buffer bw) bb) (eq (window-buffer aw) ab)))))
+(defun omnidiff-dual--schedule-link-map-update (session &optional delay)
+  "Schedule a coalesced link-map redraw for SESSION after DELAY seconds."
+  (when (and (omnidiff-dual--session-p session)
+             (memq session omnidiff-dual--sessions)
+             (not (omnidiff-dual--session-tearing-down-p session))
+             (omnidiff-dual--link-map-active-p session)
+             (null (omnidiff-dual--session-link-map-timer session)))
+    (setf (omnidiff-dual--session-link-map-timer session)
+          (run-with-timer
+           (or delay 0) nil
+           (lambda (s)
+             (when (omnidiff-dual--session-p s)
+               (setf (omnidiff-dual--session-link-map-timer s) nil)
+               (omnidiff-dual--update-link-map s)))
+           session))))
+
+(defun omnidiff-dual--on-window-event (win &optional _new-start)
+  "Schedule a link-map redraw when Dual window WIN scrolls or resizes."
+  (when-let* ((_ (window-live-p win))
+              (s (with-current-buffer (window-buffer win)
+                   (omnidiff-dual-active-session))))
+    (when (and (not (omnidiff-dual--session-tearing-down-p s))
+               (omnidiff-dual--link-map-active-p s))
+      (omnidiff-dual--schedule-link-map-update s 0))))
+
+(defun omnidiff-dual--on-pre-redisplay (win)
+  "Detect pixel-scroll changes on WIN before redisplay and schedule redraw."
+  (when-let* ((s (omnidiff-dual-active-session))
+              (_ (and (window-live-p win)
+                      (not (omnidiff-dual--session-tearing-down-p s))
+                      (omnidiff-dual--link-map-active-p s)
+                      (null (omnidiff-dual--session-link-map-timer s)))))
+    (let* ((before-p (eq win (omnidiff-dual--side-win s 'before)))
+           (after-p (and (not before-p) (eq win (omnidiff-dual--side-win s 'after)))))
+      (when (or before-p after-p)
+        (let ((vk (omnidiff-linkmap--state-viewport-key
+                   (omnidiff-dual--session-linkmap s))))
+          (when (or (not (omnidiff-linkmap--viewport-key-p vk))
+                    (not (eql (window-start win)
+                              (if before-p
+                                  (omnidiff-linkmap--viewport-key-before-start vk)
+                                (omnidiff-linkmap--viewport-key-after-start vk))))
+                    (not (eql (window-vscroll win t)
+                              (if before-p
+                                  (omnidiff-linkmap--viewport-key-before-vscroll vk)
+                                (omnidiff-linkmap--viewport-key-after-vscroll vk)))))
+            (omnidiff-dual--schedule-link-map-update s 0.016)))))))
+
+(defun omnidiff-dual--dual-visible-p (session)
+  "Return non-nil when both panes of SESSION are visible."
+  (let* ((bp (omnidiff-dual--session-before-pane session))
+         (ap (omnidiff-dual--session-after-pane session))
+         (bw (omnidiff-dual--pane-win bp))
+         (aw (omnidiff-dual--pane-win ap))
+         (bb (omnidiff-dual--pane-buf bp))
+         (ab (omnidiff-dual--pane-buf ap)))
+    (and (window-live-p bw) (window-live-p aw) (not (eq bw aw))
+         (buffer-live-p bb) (buffer-live-p ab)
+         (eq (window-buffer bw) bb) (eq (window-buffer aw) ab))))
+
+(defun omnidiff-dual--ensure-bridge-buffer (session)
+  "Return SESSION's live bridge buffer, creating and styling it if needed."
+  (let* ((lm (omnidiff-dual--session-linkmap session))
+         (bbuf (omnidiff-linkmap--state-bridge-buf lm)))
+    (unless (buffer-live-p bbuf)
+      (setq bbuf (generate-new-buffer
+                  (format " *omnidiff-linkmap-%d*" (omnidiff-dual--session-id session))))
+      (with-current-buffer bbuf
+        (setq-local omnidiff-dual--session session))
+      (omnidiff-linkmap-setup-bridge-buffer bbuf)
+      (setf (omnidiff-linkmap--state-bridge-buf lm) bbuf))
+    bbuf))
+
+(defun omnidiff-dual--layout-single (session anchor)
+  "Configure ANCHOR to show only SESSION's active side."
+  (let* ((bp (omnidiff-dual--session-before-pane session))
+         (ap (omnidiff-dual--session-after-pane session))
+         (bw (omnidiff-dual--pane-win bp))
+         (aw (omnidiff-dual--pane-win ap))
+         (side (omnidiff-dual--session-active-side session)))
+    (when (and (window-live-p bw) (window-live-p aw) (not (eq bw aw)))
+      (let ((drop (if (eq anchor bw) aw bw)))
+        (when (window-live-p drop) (ignore-errors (delete-window drop)))))
+    (set-window-buffer anchor (omnidiff-dual--side-buf session side))
+    (setf (omnidiff-dual--pane-win bp) (when (eq side 'before) anchor)
+          (omnidiff-dual--pane-win ap) (when (eq side 'after) anchor))))
+
+(defun omnidiff-dual--layout-dual-plain (session anchor)
+  "Configure two side-by-side windows for SESSION starting from ANCHOR."
+  (let* ((bp (omnidiff-dual--session-before-pane session))
+         (ap (omnidiff-dual--session-after-pane session))
+         (bb (omnidiff-dual--pane-buf bp))
+         (ab (omnidiff-dual--pane-buf ap))
+         (bw (omnidiff-dual--pane-win bp))
+         (aw (omnidiff-dual--pane-win ap)))
+    (if (and (window-live-p bw) (window-live-p aw) (not (eq bw aw)))
+        (progn (set-window-buffer bw bb) (set-window-buffer aw ab))
+      (select-window anchor)
+      (ignore-errors (delete-other-windows anchor))
+      (set-window-buffer anchor bb)
+      (let ((right (ignore-errors (split-window-right))))
+        (if (window-live-p right)
+            (progn
+              (set-window-buffer right ab)
+              (setf (omnidiff-dual--pane-win bp) anchor
+                    (omnidiff-dual--pane-win ap) right))
+          (omnidiff-dual--layout-single session anchor))))))
+
+(defun omnidiff-dual--layout-dual-bridge (session anchor)
+  "Configure 3-pane layout with center SVG link-map bridge for SESSION."
+  (let* ((bp (omnidiff-dual--session-before-pane session))
+         (ap (omnidiff-dual--session-after-pane session))
+         (bb (omnidiff-dual--pane-buf bp))
+         (ab (omnidiff-dual--pane-buf ap))
+         (bw (omnidiff-dual--pane-win bp))
+         (aw (omnidiff-dual--pane-win ap))
+         (lm (omnidiff-dual--session-linkmap session))
+         (bwin (omnidiff-linkmap--state-bridge-win lm))
+         (bbuf (omnidiff-dual--ensure-bridge-buffer session)))
+    (if (and (window-live-p bw) (window-live-p bwin) (window-live-p aw)
+             (not (eq bw aw)) (not (eq bw bwin)) (not (eq bwin aw)))
+        (progn
+          (set-window-buffer bw bb)
+          (omnidiff-linkmap-configure-bridge-window bwin bbuf)
+          (set-window-buffer aw ab))
+      (select-window anchor)
+      (ignore-errors (delete-other-windows anchor))
+      (set-window-buffer anchor bb)
+      (let* ((fr (window-frame anchor))
+             (cw (max 1 (frame-char-width fr)))
+             (plan (omnidiff-dual--link-map-split-plan
+                    (window-pixel-width anchor)
+                    (max (* 2 cw) omnidiff-dual-link-map-width)
+                    (frame-parameter fr 'right-divider-width)
+                    (* (max 10 window-min-width) cw)))
+             (window-resize-pixelwise t)
+             (mid (and plan (ignore-errors (split-window anchor (car plan) 'right t))))
+             (right (when (window-live-p mid)
+                      (omnidiff-linkmap-set-win-chrome mid 0 0 0 0 0 nil 0 nil)
+                      (ignore-errors (split-window mid (cdr plan) 'right t)))))
+        (if (and (window-live-p mid) (window-live-p right))
+            (progn
+              (omnidiff-linkmap-configure-bridge-window mid bbuf)
+              (set-window-buffer right ab)
+              (setf (omnidiff-dual--pane-win bp) anchor
+                    (omnidiff-linkmap--state-bridge-win lm) mid
+                    (omnidiff-dual--pane-win ap) right))
+          (when (window-live-p mid) (ignore-errors (delete-window mid)))
+          (omnidiff-dual--teardown-bridge session)
+          (omnidiff-dual--layout-dual-plain session anchor))))))
+
 (defun omnidiff-dual--apply-layout (session)
-  (od--ws session (id (bp before-pane) (ap after-pane) bridge-buf bridge-win active-side show-link-map sync-cache link-map-cache-key)
-    (let* ((eff (od--eff-layout session)) (want-br (and show-link-map (eq eff 'dual) (omnidiff-dual--link-map-capable-p)))
-           (bb (od--p bp buf)) (ab (od--p ap buf)) (bw (od--p bp win)) (aw (od--p ap win))
-           (b-ws (when (and (window-live-p bw) (eq (window-buffer bw) bb)) (window-start bw)))
-           (a-ws (when (and (window-live-p aw) (eq (window-buffer aw) ab)) (window-start aw)))
-           (anchor (cond ((and (eq active-side 'before) (window-live-p bw)) bw) ((and (eq active-side 'after) (window-live-p aw)) aw)
-                         ((window-live-p bw) bw) ((window-live-p aw) aw) (t (selected-window)))))
-      (setf sync-cache nil link-map-cache-key nil) (unless want-br (omnidiff-dual--teardown-bridge session))
-      (cl-flet ((cfg-br (w buf)
-                  (set-window-dedicated-p w nil) (set-window-buffer w buf) (set-window-dedicated-p w t)
-                  (set-window-parameter w 'no-other-window t) (omnidiff-dual--set-win-chrome w 0 0 0 0 0 nil 0 nil))
-                (set-single () (set-window-buffer anchor (omnidiff-dual--side-buf session active-side))
-                            (setf (od--p bp win) (when (eq active-side 'before) anchor) (od--p ap win) (when (eq active-side 'after) anchor)))
-                (mk-br-buf ()
-                  (unless (buffer-live-p bridge-buf)
-                    (setf bridge-buf (generate-new-buffer (format " *omnidiff-linkmap-%d*" id)))
-                    (with-current-buffer bridge-buf
-                      (cl-flet ((fh (fs b) (or (cl-loop for f in fs when (facep f) for h = (face-attribute f :height nil t)
-                                                        if (integerp h) return h else if (and (floatp h) (integerp b)) return (max 10 (round (* h b))))
-                                               (and (integerp b) b))))
-                        (let* ((bh (face-attribute 'default :height nil t)) (hl (fh '(omnidiff-dual-header-meta header-line) bh))
-                               (dml (default-value 'mode-line-format)))
-                          (setq-local omnidiff-dual--session session cursor-type nil header-line-format " "
-                                      mode-line-format (cond ((null dml) nil) ((equal dml "") "") (t " ")) window-size-fixed 'width truncate-lines t
-                                      auto-hscroll-mode nil show-trailing-whitespace nil indicate-empty-lines nil indicate-buffer-boundaries nil
-                                      left-fringe-width 0 right-fringe-width 0 line-spacing nil buffer-undo-list t)
-                          (face-remap-add-relative 'default :height 10)
-                          (dolist (f '(header-line header-line-inactive)) (when (facep f) (apply #'face-remap-add-relative f 'omnidiff-dual-header-meta (when (integerp hl) (list :height hl)))))
-                          (dolist (sp '((mode-line (mode-line)) (mode-line-inactive (mode-line-inactive mode-line))))
-                            (when-let* ((h (fh (cadr sp) bh)) (_ (integerp h))) (face-remap-add-relative (car sp) :height h)))))
-                      (let ((inhibit-read-only t)) (erase-buffer) (insert " ")) (setq buffer-read-only t)))
-                  bridge-buf))
-        (cl-flet ((split-2 () (let ((r (ignore-errors (split-window-right))))
-                                (if (window-live-p r) (progn (set-window-buffer r ab) (setf (od--p bp win) anchor (od--p ap win) r)) (set-single)))))
-          (cond
-           ((not (eq eff 'dual))
-            (when (and (window-live-p bw) (window-live-p aw) (not (eq bw aw)))
-              (let ((drop (if (eq anchor bw) aw bw))) (when (window-live-p drop) (ignore-errors (delete-window drop)))))
-            (set-single))
-           (want-br
-            (let ((bbuf (mk-br-buf)))
-              (if (and (window-live-p bw) (window-live-p bridge-win) (window-live-p aw) (not (eq bw aw)) (not (eq bw bridge-win)) (not (eq bridge-win aw)))
-                  (progn (set-window-buffer bw bb) (cfg-br bridge-win bbuf) (set-window-buffer aw ab))
-                (select-window anchor) (ignore-errors (delete-other-windows anchor)) (set-window-buffer anchor bb)
-                (let* ((fr (window-frame anchor)) (cw (max 1 (frame-char-width fr)))
-                       (plan (omnidiff-dual--link-map-split-plan (window-pixel-width anchor) (max (* 2 cw) omnidiff-dual-link-map-width)
-                                                                 (frame-parameter fr 'right-divider-width) (* (max 10 window-min-width) cw)))
-                       (window-resize-pixelwise t) (mid (and plan (ignore-errors (split-window anchor (car plan) 'right t))))
-                       (right (when (window-live-p mid) (omnidiff-dual--set-win-chrome mid 0 0 0 0 0 nil 0 nil) (ignore-errors (split-window mid (cdr plan) 'right t)))))
-                  (if (and (window-live-p mid) (window-live-p right))
-                      (progn (cfg-br mid bbuf) (set-window-buffer right ab) (setf (od--p bp win) anchor bridge-win mid (od--p ap win) right))
-                    (when (window-live-p mid) (ignore-errors (delete-window mid))) (omnidiff-dual--teardown-bridge session) (split-2))))))
-           ((and (window-live-p bw) (window-live-p aw) (not (eq bw aw))) (set-window-buffer bw bb) (set-window-buffer aw ab))
-           (t (select-window anchor) (ignore-errors (delete-other-windows anchor)) (set-window-buffer anchor bb) (split-2)))))
-      (dolist (sp (list (list bp bb b-ws) (list ap ab a-ws)))
-        (let ((w (od--p (car sp) win)) (ws (nth 2 sp))) (when (and ws (window-live-p w) (eq (window-buffer w) (cadr sp))) (set-window-start w ws t))))
-      (omnidiff-dual--sync-pane-chrome session)
-      (when-let* ((tw (or (omnidiff-dual--side-win session active-side) anchor))) (when (window-live-p tw) (select-window tw)))
-      (omnidiff-dual--prepare-link-map session))))
+  "Apply single, dual, or 3-pane bridge layout for SESSION."
+  (let* ((bp (omnidiff-dual--session-before-pane session))
+         (ap (omnidiff-dual--session-after-pane session))
+         (bb (omnidiff-dual--pane-buf bp))
+         (ab (omnidiff-dual--pane-buf ap))
+         (bw (omnidiff-dual--pane-win bp))
+         (aw (omnidiff-dual--pane-win ap))
+         (eff (omnidiff-dual--effective-layout session))
+         (want-br (and (omnidiff-dual--session-show-link-map session)
+                       (eq eff 'dual)
+                       (omnidiff-dual--link-map-capable-p)))
+         (b-ws (when (and (window-live-p bw) (eq (window-buffer bw) bb)) (window-start bw)))
+         (a-ws (when (and (window-live-p aw) (eq (window-buffer aw) ab)) (window-start aw)))
+         (side (omnidiff-dual--session-active-side session))
+         (anchor (cond ((and (eq side 'before) (window-live-p bw)) bw)
+                       ((and (eq side 'after) (window-live-p aw)) aw)
+                       ((window-live-p bw) bw)
+                       ((window-live-p aw) aw)
+                       (t (selected-window))))
+         (lm (omnidiff-dual--session-linkmap session)))
+    (setf (omnidiff-dual--session-sync-cache session) nil
+          (omnidiff-linkmap--state-viewport-key lm) nil
+          (omnidiff-linkmap--state-base-cache lm) nil)
+    (unless want-br (omnidiff-dual--teardown-bridge session))
+    (cond
+     ((not (eq eff 'dual)) (omnidiff-dual--layout-single session anchor))
+     (want-br (omnidiff-dual--layout-dual-bridge session anchor))
+     (t (omnidiff-dual--layout-dual-plain session anchor)))
+    (dolist (sp (list (list bp bb b-ws) (list ap ab a-ws)))
+      (let ((w (omnidiff-dual--pane-win (car sp)))
+            (ws (nth 2 sp)))
+        (when (and ws (window-live-p w) (eq (window-buffer w) (cadr sp)))
+          (set-window-start w ws t))))
+    (omnidiff-dual--sync-pane-chrome session)
+    (when-let* ((tw (or (omnidiff-dual--side-win session side) anchor)))
+      (when (window-live-p tw) (select-window tw)))
+    (omnidiff-dual--prepare-link-map session)))
+
 (defun omnidiff-dual--focus-side (session side)
   "Focus SIDE (`before' or `after') for SESSION, switching pane or buffer."
-  (od--ws session (active-side (bp before-pane) (ap after-pane))
-    (setf active-side side)
-    (when-let* ((buf (omnidiff-dual--side-buf session side)) (_ (buffer-live-p buf)))
-      (if (eq (od--eff-layout session) 'dual)
-          (let ((w (omnidiff-dual--side-win session side))) (if (and (window-live-p w) (eq (window-buffer w) buf)) (select-window w) (omnidiff-dual--apply-layout session)))
-        (let ((bw (od--p bp win)) (aw (od--p ap win)))
-          (if (and (window-live-p bw) (window-live-p aw) (not (eq bw aw))) (omnidiff-dual--apply-layout session)
-            (when-let* ((w (or (omnidiff-dual--side-win session side) (omnidiff-dual--side-win session (od--other side)) (selected-window))) (_ (window-live-p w)))
-              (set-window-buffer w buf) (setf (od--p bp win) (when (eq side 'before) w) (od--p ap win) (when (eq side 'after) w)) (select-window w))))))))
+  (setf (omnidiff-dual--session-active-side session) side)
+  (when-let* ((buf (omnidiff-dual--side-buf session side))
+              (_ (buffer-live-p buf)))
+    (if (eq (omnidiff-dual--effective-layout session) 'dual)
+        (let ((w (omnidiff-dual--side-win session side)))
+          (if (and (window-live-p w) (eq (window-buffer w) buf))
+              (select-window w)
+            (omnidiff-dual--apply-layout session)))
+      (let* ((bp (omnidiff-dual--session-before-pane session))
+             (ap (omnidiff-dual--session-after-pane session))
+             (bw (omnidiff-dual--pane-win bp))
+             (aw (omnidiff-dual--pane-win ap)))
+        (if (and (window-live-p bw) (window-live-p aw) (not (eq bw aw)))
+            (omnidiff-dual--apply-layout session)
+          (when-let* ((w (or (omnidiff-dual--side-win session side)
+                             (omnidiff-dual--side-win session (omnidiff-dual--other-side side))
+                             (selected-window)))
+                      (_ (window-live-p w)))
+            (set-window-buffer w buf)
+            (setf (omnidiff-dual--pane-win bp) (when (eq side 'before) w)
+                  (omnidiff-dual--pane-win ap) (when (eq side 'after) w))
+            (select-window w)))))))
 
-;;; Active focus, counterpart cross-highlight & synchronized scrolling
+(defun omnidiff-dual--build-side-stop-index (vec side)
+  "Build `(STARTS PREFIX-MAX INDICES STOPS)' interval index for SIDE from VEC."
+  (let (entries)
+    (dotimes (i (length vec))
+      (let* ((st (aref vec i))
+             (r1 (when (eq (omnidiff-change-stop-side st) side)
+                   (omnidiff-change-stop-range st)))
+             (lr1 (when r1 (omnidiff-engine-range-last-row r1)))
+             (r2 (when (eq (omnidiff-change-stop-counterpart-side st) side)
+                   (omnidiff-change-stop-counterpart-range st)))
+             (lr2 (when r2 (omnidiff-engine-range-last-row r2))))
+        (when lr1 (push (list (omnidiff-json-range-start-row r1) lr1 i st) entries))
+        (when (and lr2 (not lr1))
+          (push (list (omnidiff-json-range-start-row r2) lr2 i st) entries))))
+    (when entries
+      (setq entries (sort entries
+                          (lambda (a b)
+                            (if (/= (car a) (car b))
+                                (< (car a) (car b))
+                              (< (nth 2 a) (nth 2 b))))))
+      (let* ((m (length entries))
+             (srs (make-vector m 0))
+             (pmax (make-vector m 0))
+             (idxs (make-vector m 0))
+             (sts (make-vector m nil))
+             (mx -1)
+             (k 0))
+        (dolist (e entries (list srs pmax idxs sts))
+          (let ((sr (nth 0 e))
+                (lr (nth 1 e)))
+            (aset srs k sr)
+            (setq mx (max mx lr))
+            (aset pmax k mx)
+            (aset idxs k (nth 2 e))
+            (aset sts k (nth 3 e))
+            (setq k (1+ k))))))))
+
+(defun omnidiff-dual--ensure-stop-index (session)
+  "Build or return cached per-side stop interval index for SESSION."
+  (let ((stops (omnidiff-dual--session-stops session))
+        (cache (omnidiff-dual--session-stop-index-cache session)))
+    (if (and cache (eq (plist-get cache :source) stops))
+        cache
+      (let ((vec (vconcat stops)))
+        (setf (omnidiff-dual--session-stop-index-cache session)
+              (list :source stops
+                    :vec vec
+                    :before (omnidiff-dual--build-side-stop-index vec 'before)
+                    :after (omnidiff-dual--build-side-stop-index vec 'after)))))))
+
+(defun omnidiff-dual--nth-stop (session one-based-idx)
+  "Return ONE-BASED-IDX `omnidiff-change-stop' in SESSION, or nil."
+  (when (and (integerp one-based-idx) (> one-based-idx 0))
+    (let ((vec (plist-get (omnidiff-dual--ensure-stop-index session) :vec)))
+      (when (<= one-based-idx (length vec))
+        (aref vec (1- one-based-idx))))))
+
+(defun omnidiff-dual--stop-match-kind (st side row byte-col operation)
+  "Return `'range', `'cp', or nil if stop ST matches (SIDE, ROW, BYTE-COL)."
+  (when (or (not operation)
+            (eq (eq operation 'move) (eq (omnidiff-change-stop-operation st) 'move)))
+    (cond
+     ((and (eq (omnidiff-change-stop-side st) side)
+           (omnidiff-engine-range-contains-p (omnidiff-change-stop-range st) row byte-col))
+      'range)
+     ((and (eq (omnidiff-change-stop-counterpart-side st) side)
+           (omnidiff-engine-range-contains-p
+            (omnidiff-change-stop-counterpart-range st) row byte-col))
+      'cp))))
+
 (defun omnidiff-dual--find-stop-at (session side row byte-col &optional operation)
   "Return the stop at (SIDE, ROW, BYTE-COL), or nil.
 With OPERATION, distinguish moves from overlapping edits.  Leave the
 explicit n/p stop order alone when no raw token is being visited."
-  (cl-flet ((mk (st) (when (or (not operation) (eq (eq operation 'move) (eq (od--st st operation) 'move)))
-                       (cond ((and (eq (od--st st side) side) (omnidiff-engine-range-contains-p (od--st st range) row byte-col)) 'range)
-                             ((and (eq (od--st st counterpart-side) side) (omnidiff-engine-range-contains-p (od--st st counterpart-range) row byte-col)) 'cp)))))
-    (od--ws session (stops stop-index)
-      (let ((cur (and (integerp stop-index) (> stop-index 0) (nth (1- stop-index) stops))))
-        (if (and cur (mk cur)) cur
-          (let (best bp (bdr most-positive-fixnum) (bdc most-positive-fixnum))
-            (dolist (st stops best)
-              (when-let* ((k (mk st)) (pp (eq k 'range)) (r (if pp (od--st st range) (od--st st counterpart-range)))
-                          (dr (- (od--r r end-row) (od--r r start-row))) (dc (- (od--r r end-col) (od--r r start-col))))
-                (when (or (and pp (not bp)) (and (eq pp bp) (or (< dr bdr) (and (= dr bdr) (< dc bdc))))) (setq best st bp pp bdr dr bdc dc))))))))))
-(defun omnidiff-dual--sync-other-window (session other-side target-pos &optional center-p prev-target-pos prev-screen-line)
+  (when (omnidiff-dual--session-stops session)
+    (let* ((ix (omnidiff-dual--ensure-stop-index session))
+           (vec (plist-get ix :vec))
+           (sidx (omnidiff-dual--session-stop-index session))
+           (cur (and (integerp sidx) (> sidx 0) (<= sidx (length vec))
+                     (aref vec (1- sidx)))))
+      (if (and cur (omnidiff-dual--stop-match-kind cur side row byte-col operation))
+          cur
+        (when-let* ((side-ix (plist-get ix (if (eq side 'before) :before :after))))
+          (pcase-let* ((`(,srs ,pmax ,idxs ,sts) side-ix)
+                       (n (length srs))
+                       (i (omnidiff-engine-bsearch-lower pmax row))
+                       (best nil) (bp nil)
+                       (bdr most-positive-fixnum)
+                       (bdc most-positive-fixnum)
+                       (bidx most-positive-fixnum))
+            (while (and (< i n) (<= (aref srs i) row))
+              (let ((st (aref sts i)))
+                (when-let* ((k (omnidiff-dual--stop-match-kind st side row byte-col operation)))
+                  (let* ((pp (eq k 'range))
+                         (r (if pp (omnidiff-change-stop-range st)
+                              (omnidiff-change-stop-counterpart-range st)))
+                         (dr (- (omnidiff-json-range-end-row r)
+                                (omnidiff-json-range-start-row r)))
+                         (dc (- (omnidiff-json-range-end-col r)
+                                (omnidiff-json-range-start-col r)))
+                         (oi (aref idxs i)))
+                    (when (or (and pp (not bp))
+                              (and (eq pp bp)
+                                   (or (< dr bdr)
+                                       (and (= dr bdr)
+                                            (or (< dc bdc)
+                                                (and (= dc bdc) (< oi bidx)))))))
+                      (setq best st bp pp bdr dr bdc dc bidx oi)))))
+              (setq i (1+ i)))
+            best))))))
+
+(defun omnidiff-dual--sync-other-window
+    (session other-side target-pos &optional center-p prev-target-pos prev-screen-line)
   "Scroll and position OTHER-SIDE window at TARGET-POS when dual panes show."
-  (when (and omnidiff-dual-sync-scroll (not (minibuffer-window-active-p (selected-window))) (omnidiff-dual--dual-visible-p session))
-    (let ((aw (omnidiff-dual--side-win session (od--other other-side))) (ow (omnidiff-dual--side-win session other-side)) (ob (omnidiff-dual--side-buf session other-side)))
-      (when (and (window-live-p aw) (window-live-p ow) (buffer-live-p ob) (not (eq aw ow)))
-        (let ((sl (unless center-p (ignore-errors (with-current-buffer (window-buffer aw) (max 0 (1- (count-screen-lines (window-start aw) (window-point aw) t aw))))))))
-          (unless (and (not center-p) (eql target-pos prev-target-pos) (eql sl prev-screen-line) (eql (window-point ow) target-pos))
-            (with-current-buffer ob (od--expand target-pos))
-            (save-selected-window (select-window ow 'norecord) (goto-char target-pos)
-                                  (ignore-errors (if center-p (recenter) (let ((ml (max 0 (1- (window-body-height ow))))) (recenter (min ml (or sl (/ ml 2)))))))))
+  (when (and omnidiff-dual-sync-scroll
+             (not (minibuffer-window-active-p (selected-window)))
+             (omnidiff-dual--dual-visible-p session))
+    (let* ((as (omnidiff-dual--other-side other-side))
+           (ap (omnidiff-dual--pane session as))
+           (op (omnidiff-dual--pane session other-side))
+           (aw (omnidiff-dual--pane-win ap)) (ab (omnidiff-dual--pane-buf ap))
+           (ast (omnidiff-dual--pane-line-starts ap)) (atk (omnidiff-dual--pane-lines-tick ap))
+           (ow (omnidiff-dual--pane-win op)) (ob (omnidiff-dual--pane-buf op))
+           (ost (omnidiff-dual--pane-line-starts op)) (otk (omnidiff-dual--pane-lines-tick op))
+           (nofold (not (omnidiff-dual--session-fold-unchanged session))))
+      (when (and (window-live-p aw) (window-live-p ow)
+                 (buffer-live-p ob) (buffer-live-p ab) (not (eq aw ow)))
+        (let ((sl (unless center-p
+                    (if (and nofold (buffer-local-value 'truncate-lines ab)
+                             (omnidiff-dual--starts-ok-p ab ast atk))
+                        (max 0 (- (omnidiff-linkmap-find-row ast (window-point aw))
+                                  (omnidiff-linkmap-find-row ast (window-start aw))))
+                      (ignore-errors
+                        (with-current-buffer ab
+                          (max 0 (1- (count-screen-lines
+                                      (window-start aw) (window-point aw) t aw)))))))))
+          (unless (and (not center-p) (eql target-pos prev-target-pos)
+                       (eql sl prev-screen-line) (eql (window-point ow) target-pos))
+            (with-current-buffer ob (omnidiff-dual--expand-fold-at target-pos))
+            (let* ((ml (unless center-p (max 0 (1- (window-body-height ow)))))
+                   (eff-sl (unless center-p (min ml (or sl (/ ml 2))))))
+              (if (and (not center-p) nofold (buffer-local-value 'truncate-lines ob)
+                       (omnidiff-dual--starts-ok-p ob ost otk))
+                  (let* ((drow (max 0 (- (omnidiff-linkmap-find-row ost target-pos) eff-sl)))
+                         (dws (aref ost drow)))
+                    (with-current-buffer ob (goto-char target-pos))
+                    (unless (eql (window-start ow) dws) (set-window-start ow dws t))
+                    (set-window-point ow target-pos))
+                (save-selected-window
+                  (select-window ow 'norecord)
+                  (goto-char target-pos)
+                  (ignore-errors (if center-p (recenter) (recenter eff-sl)))))))
           sl)))))
+
 (defun omnidiff-dual--token-target (session side hunk &optional stop)
   "Return the opposite range for HUNK on SIDE, or an empty row anchor.
 Use the same destination for focus, inspection and RET.  A coalesced
 STOP supplies context, not the range to highlight."
-  (let* ((other (od--other side)) (range (od--h hunk range))
-         (row (od--r range start-row)) (col (od--r range start-col))
-         (alignment (od--s session alignment))
-         (move (eq (od--h hunk operation) 'move))
-         (target (or (and move (od--h hunk move-target))
-                     (cdr (omnidiff-engine-counterpart-at (od--s session json-diff) alignment side row col)))))
+  (let* ((other (omnidiff-dual--other-side side))
+         (range (omnidiff-json-hunk-range hunk))
+         (row (omnidiff-json-range-start-row range))
+         (col (omnidiff-json-range-start-col range))
+         (alignment (omnidiff-dual--session-alignment session))
+         (move (eq (omnidiff-json-hunk-operation hunk) 'move))
+         (target (or (and move (omnidiff-json-hunk-move-target hunk))
+                     (cdr (omnidiff-engine-counterpart-at
+                           (omnidiff-dual--session-json-diff session)
+                           alignment side row col)))))
     (cond
      (move
-      (if-let* ((r (omnidiff-dual--move-anchor target (od--plc (omnidiff-dual--pane session other)))))
-          (if (od--ne-p target) target
-            (make-omnidiff-json-range :start-row r :end-row r
-                                      :start-col (od--r target start-col) :end-col (od--r target start-col)))
+      (if-let* ((r (omnidiff-linkmap-move-anchor
+                    target (omnidiff-dual--pane-line-count
+                            (omnidiff-dual--pane session other)))))
+          (if (omnidiff-engine-range-last-row target)
+              target
+            (make-omnidiff-json-range
+             :start-row r :end-row r
+             :start-col (omnidiff-json-range-start-col target)
+             :end-col (omnidiff-json-range-start-col target)))
         (let ((r (omnidiff-engine-map-row alignment side row)))
           (make-omnidiff-json-range :start-row r :end-row r))))
-     ;; A non-monotone block may have no line anchor.  Use a matching
-     ;; edit at the same offset inside an equal-height paired stop.
-     ((and (not (od--ne-p target)) stop (eq (od--h hunk operation) 'update)
-           (eq (od--st stop operation) 'update) (od--ne-p (od--st stop counterpart-range)))
-      (let* ((primary (eq side (od--st stop side)))
-             (src (if primary (od--st stop range) (od--st stop counterpart-range)))
-             (dst (if primary (od--st stop counterpart-range) (od--st stop range)))
-             (delta (- (od--r dst start-row) (od--r src start-row))) (r (+ row delta)))
-        (if-let* ((_ (= (+ delta (omnidiff-engine-range-last-row src)) (omnidiff-engine-range-last-row dst)))
+     ((and (not (omnidiff-engine-range-last-row target))
+           stop
+           (eq (omnidiff-json-hunk-operation hunk) 'update)
+           (eq (omnidiff-change-stop-operation stop) 'update)
+           (omnidiff-engine-range-last-row (omnidiff-change-stop-counterpart-range stop)))
+      (let* ((primary (eq side (omnidiff-change-stop-side stop)))
+             (src (if primary (omnidiff-change-stop-range stop)
+                    (omnidiff-change-stop-counterpart-range stop)))
+             (dst (if primary (omnidiff-change-stop-counterpart-range stop)
+                    (omnidiff-change-stop-range stop)))
+             (delta (- (omnidiff-json-range-start-row dst)
+                       (omnidiff-json-range-start-row src)))
+             (r (+ row delta)))
+        (if-let* ((_ (= (+ delta (omnidiff-engine-range-last-row src))
+                        (omnidiff-engine-range-last-row dst)))
                   (_ (omnidiff-engine-range-contains-p dst r col))
-                  (peer (omnidiff-engine-hunk-at (od--sjson session other) r col))
-                  (_ (eq (od--h peer operation) 'update)))
-            (od--h peer range) target)))
+                  (peer (omnidiff-engine-hunk-at
+                         (omnidiff-dual--side-json session other) r col))
+                  (_ (eq (omnidiff-json-hunk-operation peer) 'update)))
+            (omnidiff-json-hunk-range peer)
+          target)))
      (t target))))
 
 (defun omnidiff-dual--focus-row (range row)
   "Limit the focus box to ROW of RANGE, never a whole multi-line block."
   (when-let* ((last (omnidiff-engine-range-last-row range)))
-    (let ((start (od--r range start-row)))
-      (if (= start last) range
-        (let ((r (od--clamp row start last)))
-          (make-omnidiff-json-range :start-row r :start-col (if (= r start) (od--r range start-col) 0)
-                                    :end-row (min (1+ r) (od--r range end-row))
-                                    :end-col (if (= r (od--r range end-row)) (od--r range end-col) 0)))))))
+    (let ((start (omnidiff-json-range-start-row range)))
+      (if (= start last)
+          range
+        (let ((r (omnidiff-dual--clamp row start last)))
+          (make-omnidiff-json-range
+           :start-row r
+           :start-col (if (= r start) (omnidiff-json-range-start-col range) 0)
+           :end-row (min (1+ r) (omnidiff-json-range-end-row range))
+           :end-col (if (= r (omnidiff-json-range-end-row range))
+                        (omnidiff-json-range-end-col range)
+                      0)))))))
 
 (defun omnidiff-dual--target-at-row (session side hunk row stop)
   "Resolve HUNK's counterpart at ROW on SIDE, with STOP as context."
   (let* ((cp (omnidiff-dual--token-target session side hunk stop))
-         (offset (- row (od--r (od--h hunk range) start-row))))
-    (or (omnidiff-dual--focus-row cp (+ (od--r cp start-row) offset)) cp)))
+         (offset (- row (omnidiff-json-range-start-row (omnidiff-json-hunk-range hunk)))))
+    (or (omnidiff-dual--focus-row cp (+ (omnidiff-json-range-start-row cp) offset)) cp)))
 
-(defun omnidiff-dual--sync-focus-and-counterpart (session &optional explicit-stop center-p skip-other-scroll)
+(defun omnidiff-dual--update-highlight-overlays
+    (ovs same rng buf starts face prio kind tick)
+  "Reuse OVS if SAME and live, otherwise replace with overlays for RNG in BUF."
+  (if (and same (or (null rng) (and (consp ovs) (overlayp (car ovs)) (overlay-buffer (car ovs)))))
+      ovs
+    (dolist (ov ovs) (when (overlayp ov) (delete-overlay ov)))
+    (when (and (buffer-live-p buf) starts rng (omnidiff-engine-range-last-row rng)
+               (if (integerp tick)
+                   (omnidiff-dual--starts-ok-p buf starts tick)
+                 (and (> (length starts) 0)
+                      (<= (aref starts (1- (length starts)))
+                          (with-current-buffer buf (save-restriction (widen) (point-max)))))))
+      (cl-loop for (beg . end) in (omnidiff-engine-range-to-buffer-regions rng starts buf)
+               when (< beg end)
+               collect (omnidiff-dual--make-overlay
+                        buf beg end kind prio 'face face 'evaporate t)))))
+
+(defun omnidiff-dual--resolve-focus-at (session active-side row bcol explicit-stop)
+  "Resolve focus plist (:idx :arng :crng :srow :scol) at (ACTIVE-SIDE ROW BCOL)."
+  (let* ((hk (omnidiff-engine-hunk-at (omnidiff-dual--side-json session active-side) row bcol))
+         (stop (or explicit-stop
+                   (and hk (omnidiff-dual--find-stop-at
+                            session active-side row bcol (omnidiff-json-hunk-operation hk)))))
+         (idx (and hk stop (omnidiff-change-stop-index stop)))
+         (hr (and hk (omnidiff-json-hunk-range hk)))
+         (arng (omnidiff-dual--focus-row hr row))
+         (dest (and hk (omnidiff-dual--target-at-row session active-side hk row stop)))
+         (crng (and (omnidiff-engine-range-last-row dest) dest))
+         (srow (if dest
+                   (omnidiff-json-range-start-row dest)
+                 (omnidiff-engine-map-row
+                  (omnidiff-dual--session-alignment session) active-side row)))
+         (scol (if dest (omnidiff-json-range-start-col dest) 0)))
+    (list :idx idx :arng arng :crng crng :srow srow :scol scol)))
+
+(defun omnidiff-dual--sync-focus-and-counterpart
+    (session &optional explicit-stop center-p skip-other-scroll)
   "Update active overlay, counterpart cross-highlight, and sync-scroll."
-  (od--ws session (json-diff alignment active-side editing-p sync-cache stop-index show-cross-highlight active-ovs cross-ovs minimap-cache last-cursor-state)
-    (let* ((other (od--other active-side)) (pane (omnidiff-dual--pane session active-side)) (opane (omnidiff-dual--pane session other))
-           (buf (od--p pane buf)) (obuf (od--p opane buf)))
-      (when (and json-diff alignment (buffer-live-p buf) (buffer-live-p obuf))
-        (od--pl sync-cache ((pside side) (pother other-side) (pbol bol) (prow row) (parng active-range) (pcrng cross-range) (ptpos target-pos) (psl screen-line) (pbkt bucket))
-          (let* ((st (od--p pane line-starts)) (ost (od--p opane line-starts)) (tk (od--p pane lines-tick)) (otk (od--p opane lines-tick))
-                 (pos (with-current-buffer buf (point))) (cbol (with-current-buffer buf (line-beginning-position))))
-            (if (and editing-p (not (od--starts-ok-p buf st tk)) (not explicit-stop) (not center-p) sync-cache (eq active-side pside) (integerp pbol) (= cbol pbol))
-                (setf last-cursor-state (cons active-side pos))
-              (let* ((rc (omnidiff-dual--point-to-row-byte-col buf st pos tk)) (row (car rc)) (bcol (cdr rc)) (prev-idx stop-index)
-                     (hk (omnidiff-engine-hunk-at (od--sjson session active-side) row bcol))
-                     (stop (or explicit-stop (and hk (omnidiff-dual--find-stop-at session active-side row bcol (od--h hk operation)))))
-                     (idx (and hk stop (od--st stop index)))
-                     (hr (and hk (od--h hk range))) (arng (omnidiff-dual--focus-row hr row))
-                     (dest (and hk (omnidiff-dual--target-at-row session active-side hk row stop)))
-                     (crng (and (od--ne-p dest) dest))
-                     (srow (if dest (od--r dest start-row) (omnidiff-engine-map-row alignment active-side row)))
-                     (scol (if dest (od--r dest start-col) 0)))
-                (when idx (setf stop-index idx))
-                (let ((ecross (and crng show-cross-highlight crng)) (tpos ptpos) (sl psl))
-                  (cl-flet ((upd (ovs same rng b s f prio kind tick)
-                              (if (and same (or (null rng) (and (consp ovs) (overlayp (car ovs)) (overlay-buffer (car ovs))))) ovs
-                                (dolist (ov ovs) (when (overlayp ov) (delete-overlay ov)))
-                                (when (and (buffer-live-p b) s rng (od--ne-p rng)
-                                           (if (integerp tick) (od--starts-ok-p b s tick) (and (> (length s) 0) (<= (aref s (1- (length s))) (od--ww b (point-max))))))
-                                  (cl-loop for (beg . end) in (omnidiff-engine-range-to-buffer-regions rng s b) when (< beg end) collect (od--ov b beg end kind prio 'face f 'evaporate t))))))
-                    (setf active-ovs (upd active-ovs (and sync-cache (eq active-side pside) (equal arng parng)) arng buf st 'omnidiff-dual-token-active 25 'active tk)
-                          cross-ovs (upd cross-ovs (and sync-cache (eq other pother) (equal ecross pcrng)) ecross obuf ost 'omnidiff-dual-token-counterpart 30 'cross otk)))
-                  (unless (or skip-other-scroll (and editing-p (not center-p) (not explicit-stop) sync-cache (eq active-side pside) (eql row prow)))
-                    (setq tpos (omnidiff-dual--row-byte-col-to-point obuf ost srow scol otk)
-                          sl (omnidiff-dual--sync-other-window session other tpos center-p (when (eq active-side pside) ptpos) (when (eq active-side pside) psl))))
-                  (let ((cb (when minimap-cache (let ((nb (if (and (display-graphic-p) (image-type-available-p 'svg)) 50 16))) (od--clamp (/ (* row nb) (plist-get minimap-cache :total)) 0 (1- nb)))))
-                        (prev sync-cache))
-                    (setf last-cursor-state (cons active-side pos)
-                          sync-cache (list :side active-side :other-side other :row row :bol cbol :bucket cb :focus-index idx
-                                           :active-range arng :cross-range ecross :target-pos tpos :screen-line sl))
-                    (when (or (null prev) (not (eq active-side pside)) (not (eql stop-index prev-idx)) (not (eql cb pbkt))) (omnidiff-dual--refresh-headers session))
-                    (when (od--lm-active-p session) (omnidiff-dual--schedule-link-map-update session 0))))))))))))
+  (let* ((active-side (omnidiff-dual--session-active-side session))
+         (other (omnidiff-dual--other-side active-side))
+         (pane (omnidiff-dual--pane session active-side))
+         (opane (omnidiff-dual--pane session other))
+         (buf (omnidiff-dual--pane-buf pane))
+         (obuf (omnidiff-dual--pane-buf opane)))
+    (when (and (omnidiff-dual--session-json-diff session)
+               (omnidiff-dual--session-alignment session)
+               (buffer-live-p buf) (buffer-live-p obuf))
+      (let* ((focus (omnidiff-dual--session-focus session))
+             (sc (omnidiff-dual--focus-sync-cache focus))
+             (pside (plist-get sc :side))
+             (pbol (plist-get sc :bol))
+             (st (omnidiff-dual--pane-line-starts pane))
+             (ost (omnidiff-dual--pane-line-starts opane))
+             (tk (omnidiff-dual--pane-lines-tick pane))
+             (otk (omnidiff-dual--pane-lines-tick opane))
+             (pos (with-current-buffer buf (point)))
+             (cbol (with-current-buffer buf (line-beginning-position)))
+             (editing-p (omnidiff-dual--session-editing-p session)))
+        (if (and editing-p (not (omnidiff-dual--starts-ok-p buf st tk))
+                 (not explicit-stop) (not center-p) sc
+                 (eq active-side pside) (integerp pbol) (= cbol pbol))
+            (setf (omnidiff-dual--focus-last-cursor-state focus) (cons active-side pos))
+          (let* ((rc (omnidiff-dual--point-to-row-byte-col buf st pos tk))
+                 (row (car rc)) (bcol (cdr rc))
+                 (prev-idx (omnidiff-dual--session-stop-index session))
+                 (resolved (omnidiff-dual--resolve-focus-at
+                            session active-side row bcol explicit-stop))
+                 (idx (plist-get resolved :idx))
+                 (arng (plist-get resolved :arng))
+                 (ecross (and (omnidiff-dual--session-show-cross-highlight session)
+                              (plist-get resolved :crng)))
+                 (ptpos (plist-get sc :target-pos))
+                 (psl (plist-get sc :screen-line))
+                 (tpos ptpos)
+                 (sl psl))
+            (when idx (setf (omnidiff-dual--session-stop-index session) idx))
+            (setf (omnidiff-dual--focus-active-ovs focus)
+                  (omnidiff-dual--update-highlight-overlays
+                   (omnidiff-dual--focus-active-ovs focus)
+                   (and sc (eq active-side pside) (equal arng (plist-get sc :active-range)))
+                   arng buf st 'omnidiff-dual-token-active 25 'active tk)
+                  (omnidiff-dual--focus-cross-ovs focus)
+                  (omnidiff-dual--update-highlight-overlays
+                   (omnidiff-dual--focus-cross-ovs focus)
+                   (and sc (eq other (plist-get sc :other-side))
+                        (equal ecross (plist-get sc :cross-range)))
+                   ecross obuf ost 'omnidiff-dual-token-counterpart 30 'cross otk))
+            (unless (or skip-other-scroll
+                        (and editing-p (not center-p) (not explicit-stop)
+                             sc (eq active-side pside) (eql row (plist-get sc :row))))
+              (setq tpos (omnidiff-dual--row-byte-col-to-point
+                          obuf ost (plist-get resolved :srow) (plist-get resolved :scol) otk)
+                    sl (omnidiff-dual--sync-other-window
+                        session other tpos center-p
+                        (when (eq active-side pside) ptpos)
+                        (when (eq active-side pside) psl))))
+            (omnidiff-dual--commit-focus-state
+             session focus sc pside prev-idx active-side other
+             pos row cbol idx arng ecross tpos sl)))))))
+
+(defun omnidiff-dual--commit-focus-state
+    (session focus prev-sc pside prev-idx active-side other
+             pos row cbol idx arng ecross tpos sl)
+  "Record updated focus cache on FOCUS and refresh headers and link map."
+  (let* ((mc (omnidiff-dual--session-minimap-cache session))
+         (cb (when mc
+               (let ((nb (if (and (display-graphic-p) (image-type-available-p 'svg)) 50 16)))
+                 (omnidiff-dual--clamp (/ (* row nb) (plist-get mc :total)) 0 (1- nb))))))
+    (setf (omnidiff-dual--focus-last-cursor-state focus) (cons active-side pos)
+          (omnidiff-dual--focus-sync-cache focus)
+          (list :side active-side :other-side other :row row :bol cbol :bucket cb
+                :focus-index idx :active-range arng :cross-range ecross
+                :target-pos tpos :screen-line sl))
+    (when (or (null prev-sc)
+              (not (eq active-side pside))
+              (not (eql (omnidiff-dual--session-stop-index session) prev-idx))
+              (not (eql cb (plist-get prev-sc :bucket))))
+      (omnidiff-dual--refresh-headers session))
+    (when (omnidiff-dual--link-map-active-p session)
+      (omnidiff-dual--schedule-link-map-update session 0))))
+
 (defun omnidiff-dual--post-command ()
   "Sync focus, cross-highlight, and counterpart scroll from `post-command-hook'."
   (unless omnidiff-dual--in-post-command
     (let ((omnidiff-dual--in-post-command t))
       (ignore-errors
-        (when-let* ((s (omnidiff-dual-active-session)) (side omnidiff-dual--side)
-                    (_ (and (eq (current-buffer) (window-buffer (selected-window))) (not (od--s s tearing-down-p)) (not (equal (cons side (point)) (od--s s last-cursor-state))))))
-          (setf (od--s s active-side) side) (omnidiff-dual--sync-focus-and-counterpart s nil nil))))))
+        (when-let* ((s (omnidiff-dual-active-session))
+                    (side omnidiff-dual--side)
+                    (_ (and (eq (current-buffer) (window-buffer (selected-window)))
+                            (not (omnidiff-dual--session-tearing-down-p s))
+                            (not (equal (cons side (point))
+                                        (omnidiff-dual--session-last-cursor-state s))))))
+          (setf (omnidiff-dual--session-active-side s) side)
+          (omnidiff-dual--sync-focus-and-counterpart s nil nil))))))
 
-;;; BOM helpers, buffer creation, syntax highlighting & attachment
-(defun omnidiff-dual--buffer-starts-with-bom-p (buf) "Return non-nil when BUF starts with U+FEFF." (and (buffer-live-p buf) (od--ww buf (eql (char-after (point-min)) #xfeff))))
-(defun od--real-file-p (p) (and (stringp p) (not (string-empty-p p)) (not (string= p "/dev/null")) (file-regular-p p) (file-readable-p p)))
-(defun od--file-bom-p (path)
-  (when (od--real-file-p path)
-    (ignore-errors (with-temp-buffer (set-buffer-multibyte nil) (insert-file-contents-literally path nil 0 4)
-                     (let ((n (buffer-size)) (c1 (char-after 1)) (c2 (char-after 2)))
-                       (or (and (>= n 3) (= c1 #xef) (= c2 #xbb) (= (char-after 3) #xbf))
-                           (and (>= n 2) (or (and (= c1 #xff) (= c2 #xfe)) (and (= c1 #xfe) (= c2 #xff))))
-                           (and (>= n 4) (= c1 0) (= c2 0) (= (char-after 3) #xfe) (= (char-after 4) #xff))))))))
-(defun od--buf-bom-stripped-p (buf)
+(defsubst omnidiff-dual--string-has-bom-p (str)
+  "Return non-nil when STR starts with a UTF-8 BOM character (U+FEFF)."
+  (and (stringp str) (> (length str) 0) (= (aref str 0) #xfeff)))
+
+(defsubst omnidiff-dual--strip-bom (str)
+  "Return STR with any leading U+FEFF character removed."
+  (if (omnidiff-dual--string-has-bom-p str) (substring str 1) str))
+
+(defun omnidiff-dual--buffer-starts-with-bom-p (buf)
+  "Return non-nil when BUF starts with U+FEFF."
+  (and (buffer-live-p buf)
+       (with-current-buffer buf
+         (save-restriction (widen) (eql (char-after (point-min)) #xfeff)))))
+
+(defun omnidiff-dual--real-file-p (path)
+  "Return non-nil when PATH is an existing, readable regular file."
+  (and (stringp path) (not (string-empty-p path))
+       (not (string= path "/dev/null"))
+       (file-regular-p path) (file-readable-p path)))
+
+(defun omnidiff-dual--file-has-bom-p (path)
+  "Return non-nil when file at PATH begins with a UTF-8/16/32 BOM."
+  (when (omnidiff-dual--real-file-p path)
+    (ignore-errors
+      (with-temp-buffer
+        (set-buffer-multibyte nil)
+        (insert-file-contents-literally path nil 0 4)
+        (let ((n (buffer-size))
+              (c1 (char-after 1))
+              (c2 (char-after 2)))
+          (or (and (>= n 3) (= c1 #xef) (= c2 #xbb) (= (char-after 3) #xbf))
+              (and (>= n 2) (or (and (= c1 #xff) (= c2 #xfe))
+                                (and (= c1 #xfe) (= c2 #xff))))
+              (and (>= n 4) (= c1 0) (= c2 0)
+                   (= (char-after 3) #xfe) (= (char-after 4) #xff))))))))
+
+(defun omnidiff-dual--buf-bom-stripped-p (buf)
+  "Return non-nil when BUF decoded a BOM coding system without literal U+FEFF."
   (when (buffer-live-p buf)
     (with-current-buffer buf
       (let ((cs buffer-file-coding-system))
-        (and (symbolp cs) (coding-system-p cs) (or (coding-system-get cs :bom) (string-match-p "with-signature" (symbol-name cs)))
+        (and (symbolp cs) (coding-system-p cs)
+             (or (coding-system-get cs :bom)
+                 (string-match-p "with-signature" (symbol-name cs)))
              (not (eql (save-restriction (widen) (char-after (point-min))) #xfeff)))))))
-(defun od--make-ephem-buf (side disp content hint show-syntax)
-  (let ((buf (generate-new-buffer (format "*omnidiff %s: %s*" (if (eq side 'before) "BEFORE" "AFTER") disp))))
-    (with-current-buffer buf
-      (let ((inhibit-read-only t)) (insert (od--strip-bom (or content "")))) (goto-char (point-min)) (set-buffer-modified-p nil) (setq buffer-undo-list t)
-      (when (and (stringp hint) (not (string-empty-p hint)) (not (string= hint "/dev/null")) (<= (buffer-size) omnidiff-dual-syntax-max-bytes))
-        (let ((buffer-file-name (expand-file-name hint)) (enable-local-variables nil) (enable-dir-local-variables nil))
-          (ignore-errors (delay-mode-hooks (set-auto-mode t))) (setq delayed-mode-hooks nil)
-          (when (derived-mode-p 'image-mode 'archive-mode 'tar-mode 'doc-view-mode)
-            (ignore-errors (delay-mode-hooks (if (string-match-p "\\.svgz?\\'" hint) (xml-mode) (fundamental-mode)))) (setq delayed-mode-hooks nil)))
-        (when (and show-syntax (not (eq major-mode 'fundamental-mode))) (ignore-errors (font-lock-mode 1) (when noninteractive (font-lock-ensure))))))
-    buf))
-(defconst od--pane-hooks
-  '((post-command-hook . omnidiff-dual--post-command) (kill-buffer-hook . od--on-kill-buf) (change-major-mode-hook . od--on-mode-change)
-    (window-scroll-functions . omnidiff-dual--on-window-event) (window-size-change-functions . omnidiff-dual--on-window-event) (pre-redisplay-functions . omnidiff-dual--on-pre-redisplay)))
-(defun od--detach-pane (pane &optional dying-buf keep-buffer)
-  (when pane
-    (od--wp pane (buf win owns-buf-p orig-state header-cache)
-      (let ((b buf) (owns owns-buf-p) (orig orig-state))
-        (setf buf nil orig-state nil header-cache nil) (omnidiff-dual--set-win-chrome win nil nil nil nil nil t nil t)
-        (when (buffer-live-p b)
-          (with-current-buffer b
-            (dolist (h od--pane-hooks) (remove-hook (car h) (cdr h) t))
-            (remove-hook 'after-save-hook #'omnidiff-dual--on-after-save t) (remove-hook 'after-change-functions #'od--on-after-change t)
-            (od--clear-ovs b) (when (listp buffer-invisibility-spec) (remove-from-invisibility-spec 'omnidiff-dual-fold))
-            (if (and owns (not keep-buffer) (not (eq b dying-buf))) (kill-buffer b)
-              (od--pl orig (read-only line-numbers header-line-local-p header-line font-lock hl-remap-cookie hl-inactive-remap-cookie)
-                (when (bound-and-true-p omnidiff-dual-mode) (omnidiff-dual-mode -1)) (when (bound-and-true-p omnidiff-dual-edit-mode) (omnidiff-dual-edit-mode -1))
-                (setq buffer-read-only read-only) (when (and (not line-numbers) (bound-and-true-p display-line-numbers-mode)) (display-line-numbers-mode -1))
-                (if header-line-local-p (setq-local header-line-format header-line) (kill-local-variable 'header-line-format))
-                (dolist (c (list hl-remap-cookie hl-inactive-remap-cookie)) (when c (ignore-errors (face-remap-remove-relative c))))
-                (unless (eq (and font-lock t) (and (bound-and-true-p font-lock-mode) t)) (ignore-errors (font-lock-mode (if font-lock 1 -1))))
-                (setq-local omnidiff-dual--session nil omnidiff-dual--side nil)))))))))
-(defun omnidiff-dual--ensure-tmpdir (session) "Return SESSION's temp dir, creating lazily."
-  (od--ws session (tmpdir) (unless (and tmpdir (file-directory-p tmpdir)) (setf tmpdir (make-temp-file "omnidiff-dual-" t))) tmpdir))
-(defun od--del-temps (paths)
-  (dolist (p paths) (when (and (stringp p) (file-exists-p p)) (ignore-errors (delete-file p))
-                          (when-let* ((d (file-name-directory p))) (when (file-directory-p d) (ignore-errors (delete-directory d nil)))))))
 
-;;; Diff application & asynchronous recompute
+(defvar omnidiff-dual--ts-remap-cache :uninitialized
+  "Cached tree-sitter `major-mode-remap-alist' delta pairs.")
+
+(defun omnidiff-dual--ts-remap-alist ()
+  "Build `major-mode-remap-alist' entries from `omnidiff-engine-ts-mode-alist'."
+  (when (eq omnidiff-dual--ts-remap-cache :uninitialized)
+    (let (pairs)
+      (dolist (entry omnidiff-engine-ts-mode-alist)
+        (let* ((classic (car entry))
+               (ts (omnidiff-engine-prefer-treesit-mode classic)))
+          (unless (eq ts classic)
+            (push (cons classic ts) pairs))))
+      (setq omnidiff-dual--ts-remap-cache pairs)))
+  (append omnidiff-dual--ts-remap-cache
+          (and (boundp 'major-mode-remap-alist) major-mode-remap-alist)))
+
+(defun omnidiff-dual--make-ephemeral-buffer (side disp content hint show-syntax)
+  "Create read-only ephemeral buffer for SIDE showing CONTENT with syntax HINT."
+  (let ((buf (generate-new-buffer
+              (format "*omnidiff %s: %s*" (if (eq side 'before) "BEFORE" "AFTER") disp))))
+    (with-current-buffer buf
+      (let ((inhibit-read-only t))
+        (insert (omnidiff-dual--strip-bom (or content ""))))
+      (goto-char (point-min))
+      (set-buffer-modified-p nil)
+      (setq buffer-undo-list t)
+      (when (and (stringp hint) (not (string-empty-p hint))
+                 (not (string= hint "/dev/null"))
+                 (<= (buffer-size) omnidiff-dual-syntax-max-bytes))
+        (omnidiff-engine-with-quiet-mode-env
+          (let ((buffer-file-name (expand-file-name hint))
+                (major-mode-remap-alist (omnidiff-dual--ts-remap-alist)))
+            (ignore-errors (delay-mode-hooks (set-auto-mode t)))
+            (setq delayed-mode-hooks nil)
+            (when (derived-mode-p 'image-mode 'archive-mode 'tar-mode 'doc-view-mode)
+              (ignore-errors
+                (delay-mode-hooks
+                  (if (string-match-p "\\.svgz?\\'" hint)
+                      (xml-mode)
+                    (fundamental-mode))))
+              (setq delayed-mode-hooks nil))))
+        (when (and show-syntax (not (eq major-mode 'fundamental-mode)))
+          (ignore-errors
+            (font-lock-mode 1)
+            (when noninteractive
+              (font-lock-ensure (point-min) (min (point-max) 16384)))))))
+    buf))
+
+(defconst omnidiff-dual--pane-hooks
+  '((post-command-hook . omnidiff-dual--post-command)
+    (kill-buffer-hook . omnidiff-dual--on-kill-buffer)
+    (change-major-mode-hook . omnidiff-dual--on-mode-change)
+    (window-scroll-functions . omnidiff-dual--on-window-event)
+    (window-size-change-functions . omnidiff-dual--on-window-event)
+    (pre-redisplay-functions . omnidiff-dual--on-pre-redisplay))
+  "Buffer-local hooks installed on attached Dual panes.")
+
+(defun omnidiff-dual--detach-pane (pane &optional dying-buf keep-buffer)
+  "Detach hooks, overlays, and visual chrome from PANE, restoring user state."
+  (when pane
+    (let ((b (omnidiff-dual--pane-buf pane))
+          (win (omnidiff-dual--pane-win pane))
+          (owns (omnidiff-dual--pane-owns-buf-p pane))
+          (orig (omnidiff-dual--pane-orig-state pane)))
+      (setf (omnidiff-dual--pane-buf pane) nil
+            (omnidiff-dual--pane-orig-state pane) nil
+            (omnidiff-dual--pane-header-cache pane) nil
+            (omnidiff-dual--pane-right-lineno-cache pane) nil)
+      (omnidiff-linkmap-set-win-chrome win nil nil nil nil nil t nil t)
+      (when (buffer-live-p b)
+        (with-current-buffer b
+          (dolist (h omnidiff-dual--pane-hooks)
+            (remove-hook (car h) (cdr h) t))
+          (remove-hook 'after-save-hook #'omnidiff-dual--on-after-save t)
+          (remove-hook 'after-change-functions #'omnidiff-dual--on-after-change t)
+          (omnidiff-dual--clear-overlays b)
+          (when (listp buffer-invisibility-spec)
+            (remove-from-invisibility-spec 'omnidiff-dual-fold))
+          (if (and owns (not keep-buffer) (not (eq b dying-buf)))
+              (kill-buffer b)
+            (when (bound-and-true-p omnidiff-dual-mode) (omnidiff-dual-mode -1))
+            (when (bound-and-true-p omnidiff-dual-edit-mode) (omnidiff-dual-edit-mode -1))
+            (setq buffer-read-only (plist-get orig :read-only))
+            (when (and (not (plist-get orig :line-numbers))
+                       (bound-and-true-p display-line-numbers-mode))
+              (display-line-numbers-mode -1))
+            (if (plist-get orig :header-line-local-p)
+                (setq-local header-line-format (plist-get orig :header-line))
+              (kill-local-variable 'header-line-format))
+            (dolist (c (list (plist-get orig :hl-remap-cookie)
+                             (plist-get orig :hl-inactive-remap-cookie)))
+              (when c (ignore-errors (face-remap-remove-relative c))))
+            (unless (eq (and (plist-get orig :font-lock) t)
+                        (and (bound-and-true-p font-lock-mode) t))
+              (ignore-errors (font-lock-mode (if (plist-get orig :font-lock) 1 -1))))
+            (setq-local omnidiff-dual--session nil
+                        omnidiff-dual--side nil)))))))
+
+(defun omnidiff-dual--ensure-tmpdir (session)
+  "Return SESSION's temporary directory, creating it lazily if needed."
+  (let ((dir (omnidiff-dual--session-tmpdir session)))
+    (unless (and dir (file-directory-p dir))
+      (setq dir (make-temp-file "omnidiff-dual-" t))
+      (setf (omnidiff-dual--session-tmpdir session) dir))
+    dir))
+
+(defun omnidiff-dual--delete-temp-files (paths)
+  "Delete temporary files in PATHS and any now-empty parent directories."
+  (dolist (p paths)
+    (when (and (stringp p) (file-exists-p p))
+      (ignore-errors (delete-file p))
+      (when-let* ((d (file-name-directory p)))
+        (when (file-directory-p d)
+          (ignore-errors (delete-directory d nil)))))))
+
 (defun omnidiff-dual--goto-stop (session stop &optional center-p)
   "Focus and move point to `omnidiff-change-stop' STOP in SESSION."
-  (let* ((side (od--st stop side)) (rng (od--st stop range)))
-    (od--wp (omnidiff-dual--pane session side) (buf line-starts lines-tick)
-      (when (buffer-live-p buf)
-        (setf (od--s session stop-index) (od--st stop index)) (omnidiff-dual--focus-side session side)
-        (let ((pos (omnidiff-dual--row-byte-col-to-point buf line-starts (od--r rng start-row) (od--r rng start-col) lines-tick)))
-          (with-current-buffer buf (od--expand pos) (goto-char pos) (when center-p (ignore-errors (recenter)))))
-        (omnidiff-dual--sync-focus-and-counterpart session stop center-p)))))
+  (let* ((side (omnidiff-change-stop-side stop))
+         (rng (omnidiff-change-stop-range stop))
+         (pane (omnidiff-dual--pane session side))
+         (buf (omnidiff-dual--pane-buf pane)))
+    (when (buffer-live-p buf)
+      (setf (omnidiff-dual--session-stop-index session) (omnidiff-change-stop-index stop))
+      (omnidiff-dual--focus-side session side)
+      (let ((pos (omnidiff-dual--row-byte-col-to-point
+                  buf (omnidiff-dual--pane-line-starts pane)
+                  (omnidiff-json-range-start-row rng)
+                  (omnidiff-json-range-start-col rng)
+                  (omnidiff-dual--pane-lines-tick pane))))
+        (with-current-buffer buf
+          (omnidiff-dual--expand-fold-at pos)
+          (goto-char pos)
+          (when center-p (ignore-errors (recenter)))))
+      (omnidiff-dual--sync-focus-and-counterpart session stop center-p))))
+
 (defun omnidiff-dual--clear-inspection (session)
-  "Discard SESSION's read-only comparison and any cached token groups."
-  (let ((buf (od--s session inspect-buffer)))
-    (od--ss session inspect-buffer nil inspect-index nil)
+  "Discard SESSION's read-only comparison buffer and cached token groups."
+  (let ((buf (omnidiff-dual--session-inspect-buffer session)))
+    (setf (omnidiff-dual--session-inspect-buffer session) nil
+          (omnidiff-dual--session-inspect-index session) nil)
     (when (buffer-live-p buf)
       (quit-windows-on buf nil t)
       (kill-buffer buf))))
 
-(defun omnidiff-dual--apply-diff (session json-diff &optional preserve-cursor initial-side initial-line b-diff-bom a-diff-bom)
+(defun omnidiff-dual--shift-bom-range (r delta)
+  "Shift row-0 byte columns of range R by DELTA when DELTA is non-zero."
+  (when r
+    (let ((s0 (omnidiff-json-range-start-row r))
+          (e0 (omnidiff-json-range-end-row r)))
+      (if (and (/= s0 0) (/= e0 0))
+          r
+        (make-omnidiff-json-range
+         :start-row s0
+         :start-col (if (= s0 0)
+                        (max 0 (+ (omnidiff-json-range-start-col r) delta))
+                      (omnidiff-json-range-start-col r))
+         :end-row e0
+         :end-col (if (= e0 0)
+                      (max 0 (+ (omnidiff-json-range-end-col r) delta))
+                    (omnidiff-json-range-end-col r)))))))
+
+(defun omnidiff-dual--shift-bom-side (sj own-delta target-delta)
+  "Adjust row-0 UTF-8 byte columns in `omnidiff-json-side' SJ for stripped BOM."
+  (when sj
+    (if (and (= own-delta 0) (= target-delta 0))
+        sj
+      (make-omnidiff-json-side
+       :path (omnidiff-json-side-path sj)
+       :language (omnidiff-json-side-language sj)
+       :encoding (omnidiff-json-side-encoding sj)
+       :hunks (cl-loop for h in (omnidiff-json-side-hunks sj)
+                       for nr = (if (/= own-delta 0)
+                                    (omnidiff-dual--shift-bom-range
+                                     (omnidiff-json-hunk-range h) own-delta)
+                                  (omnidiff-json-hunk-range h))
+                       when (omnidiff-engine-range-last-row nr)
+                       collect
+                       (let* ((mt (omnidiff-json-hunk-move-target h))
+                              (sh (when mt
+                                    (if (/= target-delta 0)
+                                        (omnidiff-dual--shift-bom-range mt target-delta)
+                                      mt))))
+                         (make-omnidiff-json-hunk
+                          :operation (omnidiff-json-hunk-operation h)
+                          :range nr
+                          :move-target (when (and sh (omnidiff-engine-range-last-row sh)) sh)
+                          :reference-line (omnidiff-json-hunk-reference-line h))))))))
+
+(defun omnidiff-dual--adjust-diff-for-bom (json-diff bb ab b-diff-bom a-diff-bom)
+  "Shift row-0 columns in JSON-DIFF by -3 where diff saw a BOM stripped in BUF."
+  (when json-diff
+    (let ((bs (if (and b-diff-bom (not (omnidiff-dual--buffer-starts-with-bom-p bb))) -3 0))
+          (as (if (and a-diff-bom (not (omnidiff-dual--buffer-starts-with-bom-p ab))) -3 0)))
+      (if (and (= bs 0) (= as 0))
+          json-diff
+        (make-omnidiff-json-diff
+         :before (omnidiff-dual--shift-bom-side (omnidiff-json-diff-before json-diff) bs as)
+         :after (omnidiff-dual--shift-bom-side (omnidiff-json-diff-after json-diff) as bs)
+         :large-residual (omnidiff-json-diff-large-residual json-diff)
+         :summary (omnidiff-json-diff-summary json-diff)
+         :binary-p (omnidiff-json-diff-binary-p json-diff)
+         :picture (omnidiff-json-diff-picture json-diff)
+         :container (omnidiff-json-diff-container json-diff))))))
+
+(defun omnidiff-dual--position-after-diff
+    (session stops preserve-cursor initial-side initial-line)
+  "Place point and focus appropriately after applying a new diff to SESSION."
+  (cond
+   (preserve-cursor
+    (omnidiff-dual--sync-focus-and-counterpart session nil nil))
+   ((and (integerp initial-line) (> initial-line 0))
+    (let* ((ts (if (eq initial-side 'before) 'before 'after))
+           (pane (omnidiff-dual--pane session ts))
+           (buf (omnidiff-dual--pane-buf pane))
+           (starts (omnidiff-dual--pane-line-starts pane)))
+      (omnidiff-dual--focus-side session ts)
+      (when (and (buffer-live-p buf) starts (> (length starts) 0))
+        (let ((pos (omnidiff-dual--row-byte-col-to-point
+                    buf starts (1- initial-line) 0
+                    (omnidiff-dual--pane-lines-tick pane))))
+          (with-current-buffer buf
+            (omnidiff-dual--expand-fold-at pos)
+            (goto-char pos)
+            (ignore-errors (recenter)))))
+      (omnidiff-dual--sync-focus-and-counterpart session nil t)))
+   (stops (omnidiff-dual--goto-stop session (car stops) t))
+   (t
+    (omnidiff-dual--clear-focus-overlays session)
+    (omnidiff-dual--focus-side session (if (eq initial-side 'before) 'before 'after))
+    (dolist (b (list (omnidiff-dual-session-after-buf session)
+                     (omnidiff-dual-session-before-buf session)))
+      (with-current-buffer b (goto-char (point-min))))
+    (omnidiff-dual--refresh-headers session))))
+
+(defun omnidiff-dual--apply-diff
+    (session json-diff &optional preserve-cursor initial-side initial-line b-diff-bom a-diff-bom)
   "Install JSON-DIFF on SESSION, computing alignment, stops, and overlays."
   (omnidiff-dual--clear-inspection session)
-  (od--ws session ((bp before-pane) (ap after-pane) whole-updates editing-p active-side)
-    (let* ((bb (od--p bp buf)) (ab (od--p ap buf))
-           (jd (when json-diff
-                 (let ((bs (if (and b-diff-bom (not (omnidiff-dual--buffer-starts-with-bom-p bb))) -3 0))
-                       (as (if (and a-diff-bom (not (omnidiff-dual--buffer-starts-with-bom-p ab))) -3 0)))
-                   (if (and (= bs 0) (= as 0)) json-diff
-                     (cl-labels ((sr (r d) (when r (let ((s0 (od--r r start-row)) (e0 (od--r r end-row)))
-                                                     (if (and (/= s0 0) (/= e0 0)) r
-                                                       (make-omnidiff-json-range :start-row s0 :start-col (if (= s0 0) (max 0 (+ (od--r r start-col) d)) (od--r r start-col))
-                                                                                 :end-row e0 :end-col (if (= e0 0) (max 0 (+ (od--r r end-col) d)) (od--r r end-col)))))))
-                                 (asj (sj od td)
-                                   (when sj (if (and (= od 0) (= td 0)) sj
-                                              (make-omnidiff-json-side :path (od--js sj path) :language (od--js sj language) :encoding (od--js sj encoding)
-                                               :hunks (cl-loop for h in (od--js sj hunks) for nr = (if (/= od 0) (sr (od--h h range) od) (od--h h range)) when (od--ne-p nr)
-                                                               collect (let* ((mt (od--h h move-target)) (sh (when mt (if (/= td 0) (sr mt td) mt))))
-                                                                         (make-omnidiff-json-hunk :operation (od--h h operation) :range nr :move-target (when (and sh (od--ne-p sh)) sh)
-                                                                                                  :reference-line (od--h h reference-line)))))))))
-                       (make-omnidiff-json-diff :before (asj (od--jd json-diff before) bs as) :after (asj (od--jd json-diff after) as bs)
-                        :large-residual (od--jd json-diff large-residual) :summary (od--jd json-diff summary)
-                        :binary-p (od--jd json-diff binary-p) :picture (od--jd json-diff picture) :container (od--jd json-diff container)))))))
-           (gst (lambda (p b) (if (od--starts-ok-p b (od--p p line-starts) (od--p p lines-tick)) (od--p p line-starts) (omnidiff-engine-buffer-line-offsets b))))
-           (bs (funcall gst bp bb)) (as (funcall gst ap ab)) (bl (omnidiff-dual--buffer-lines bb bs)) (al (omnidiff-dual--buffer-lines ab as))
-           (jd (if whole-updates jd (omnidiff-engine-refine-multiline-updates jd bl al)))
-           (align (omnidiff-engine-compute-alignment bl al jd)) (stops (omnidiff-engine-build-change-stops jd align))
-           (folds-p (not (and preserve-cursor editing-p)))
-           (ckinds (if folds-p '(token fringe fold fold-nl) '(token fringe))))
-      (od--ps bp line-starts bs lines-tick (buffer-chars-modified-tick bb)) (od--ps ap line-starts as lines-tick (buffer-chars-modified-tick ab))
-      (od--ss session json-diff jd alignment align stops stops minimap-cache nil last-cursor-state nil sync-cache nil link-map-cache-key nil right-lineno-cache nil)
-      (od--ss session link-blocks nil link-map-hitboxes nil last-jump nil)
-      (unless preserve-cursor
-        (od--ss session fold-unchanged (pcase omnidiff-dual-fold-unchanged ('nil nil) ('auto (> (max (od--plc bp) (od--plc ap)) omnidiff-dual-auto-fold-lines)) (_ t))
-                stop-index (if stops 1 0) last-jump nil))
-      (od--clear-ovs bb ckinds) (od--clear-ovs ab ckinds)
-      (omnidiff-dual--apply-side-overlays session 'before t) (omnidiff-dual--apply-side-overlays session 'after t)
-      (when folds-p (omnidiff-dual--apply-folds session t)
-            (when preserve-cursor (when-let* ((abuf (omnidiff-dual--side-buf session active-side)) (_ (buffer-live-p abuf))) (with-current-buffer abuf (od--expand (point))))))
-      (cond
-       (preserve-cursor (omnidiff-dual--sync-focus-and-counterpart session nil nil))
-       ((and (integerp initial-line) (> initial-line 0))
-        (let ((ts (if (eq initial-side 'before) 'before 'after)))
-          (omnidiff-dual--focus-side session ts)
-          (od--wp (omnidiff-dual--pane session ts) (buf line-starts lines-tick)
-            (when (and (buffer-live-p buf) line-starts (> (length line-starts) 0))
-              (let ((pos (omnidiff-dual--row-byte-col-to-point buf line-starts (1- initial-line) 0 lines-tick)))
-                (with-current-buffer buf (od--expand pos) (goto-char pos) (ignore-errors (recenter))))))
-          (omnidiff-dual--sync-focus-and-counterpart session nil t)))
-       (stops (omnidiff-dual--goto-stop session (car stops) t))
-       (t (omnidiff-dual--clear-focus-overlays session) (omnidiff-dual--focus-side session (if (eq initial-side 'before) 'before 'after))
-          (dolist (b (list ab bb)) (with-current-buffer b (goto-char (point-min)))) (omnidiff-dual--refresh-headers session)))
-      (when (od--lm-active-p session) (omnidiff-dual--sync-pane-chrome session) (omnidiff-dual--prepare-link-map session))
-      (run-hooks 'omnidiff-dual-after-diff-hook))))
-(defun od--snapshot-paths (session &optional tmpdir)
-  (od--ws session ((bp before-pane) (ap after-pane) display-path)
-    (let* ((bb (od--p bp buf)) (ab (od--p ap buf)) (bpath (od--p bp path)) (apath (od--p ap path))
-           (bbom (od--p bp has-bom)) (abom (od--p ap has-bom)) (hint (or display-path apath bpath "file"))
-           (dok-p (lambda (p b) (and (stringp p) (or (string= p "/dev/null") (and (file-exists-p p) (or (not (buffer-live-p b)) (not (buffer-modified-p b))))))))
-           (bdok (funcall dok-p bpath bb)) (adok (funcall dok-p apath ab)) temps)
-      (when (and bbom abom)
-        (when (and (not adok) bdok (not (string= bpath "/dev/null")) (buffer-live-p bb) (not (omnidiff-dual--buffer-starts-with-bom-p bb))) (setq bdok nil))
-        (when (and (not bdok) adok (not (string= apath "/dev/null")) (buffer-live-p ab) (not (omnidiff-dual--buffer-starts-with-bom-p ab))) (setq adok nil)))
-      (cl-flet ((snap (buf path bom dok)
-                  (cond (dok (cons path (and (not (string= path "/dev/null")) bom)))
-                        ((buffer-live-p buf) (let ((f (omnidiff-engine-write-temp-for-buffer buf (or tmpdir (omnidiff-dual--ensure-tmpdir session)) hint)))
-                                               (push f temps) (cons f (omnidiff-dual--buffer-starts-with-bom-p buf))))
-                        (t (cons "/dev/null" nil)))))
-        (condition-case err (let ((bs (snap bb bpath bbom bdok)) (as (snap ab apath abom adok))) (list (car bs) (car as) temps (cdr bs) (cdr as)))
-          (error (od--del-temps temps) (signal (car err) (cdr err))))))))
-(defun omnidiff-dual-session-snapshot-paths (session &optional tmpdir) "Return `(BEFORE-FILE AFTER-FILE TEMP-FILES)' for invoking `omnidiff'."
-  (seq-take (od--snapshot-paths session tmpdir) 3))
+  (let* ((bp (omnidiff-dual--session-before-pane session))
+         (ap (omnidiff-dual--session-after-pane session))
+         (bb (omnidiff-dual--pane-buf bp))
+         (ab (omnidiff-dual--pane-buf ap))
+         (jd0 (omnidiff-dual--adjust-diff-for-bom json-diff bb ab b-diff-bom a-diff-bom))
+         (bs (if (omnidiff-dual--starts-ok-p bb (omnidiff-dual--pane-line-starts bp)
+                                             (omnidiff-dual--pane-lines-tick bp))
+                 (omnidiff-dual--pane-line-starts bp)
+               (omnidiff-engine-buffer-line-offsets bb)))
+         (as (if (omnidiff-dual--starts-ok-p ab (omnidiff-dual--pane-line-starts ap)
+                                             (omnidiff-dual--pane-lines-tick ap))
+                 (omnidiff-dual--pane-line-starts ap)
+               (omnidiff-engine-buffer-line-offsets ab)))
+         (bl (omnidiff-dual--buffer-lines bb bs))
+         (al (omnidiff-dual--buffer-lines ab as))
+         (jd (if (omnidiff-dual--session-whole-updates session)
+                 jd0
+               (omnidiff-engine-refine-multiline-updates jd0 bl al)))
+         (align (omnidiff-engine-compute-alignment bl al jd))
+         (stops (omnidiff-engine-build-change-stops jd align))
+         (folds-p (not (and preserve-cursor (omnidiff-dual--session-editing-p session))))
+         (ckinds (if folds-p '(token fringe fold fold-nl) '(token fringe)))
+         (old-snap (omnidiff-dual--session-snapshot session))
+         (focus (omnidiff-dual--session-focus session))
+         (lm (omnidiff-dual--session-linkmap session)))
+    (setf (omnidiff-dual--pane-line-starts bp) bs
+          (omnidiff-dual--pane-lines-tick bp) (buffer-chars-modified-tick bb)
+          (omnidiff-dual--pane-line-starts ap) as
+          (omnidiff-dual--pane-lines-tick ap) (buffer-chars-modified-tick ab))
+    (omnidiff-dual--clear-right-lineno session ab)
+    (setf (omnidiff-dual--session-snapshot session)
+          (make-omnidiff-dual--snapshot
+           :json-diff jd :alignment align :stops stops
+           :stop-index (if preserve-cursor
+                           (omnidiff-dual--snapshot-stop-index old-snap)
+                         (if stops 1 0))
+           :fold-rev (omnidiff-dual--snapshot-fold-rev old-snap))
+          (omnidiff-dual--focus-last-cursor-state focus) nil
+          (omnidiff-dual--focus-sync-cache focus) nil
+          (omnidiff-linkmap--state-viewport-key lm) nil
+          (omnidiff-linkmap--state-base-cache lm) nil
+          (omnidiff-linkmap--state-blocks lm) nil
+          (omnidiff-linkmap--state-blocks-index lm) nil
+          (omnidiff-linkmap--state-hitboxes lm) nil)
+    (unless preserve-cursor
+      (setf (omnidiff-dual--session-fold-unchanged session)
+            (pcase omnidiff-dual-fold-unchanged
+              ('nil nil)
+              ('auto (> (max (omnidiff-dual--pane-line-count bp)
+                             (omnidiff-dual--pane-line-count ap))
+                        omnidiff-dual-auto-fold-lines))
+              (_ t))))
+    (omnidiff-dual--clear-overlays bb ckinds)
+    (omnidiff-dual--clear-overlays ab ckinds)
+    (omnidiff-dual--apply-side-overlays session 'before t)
+    (omnidiff-dual--apply-side-overlays session 'after t)
+    (when folds-p
+      (omnidiff-dual--apply-folds session t)
+      (when preserve-cursor
+        (when-let* ((abuf (omnidiff-dual--side-buf
+                           session (omnidiff-dual--session-active-side session)))
+                    (_ (buffer-live-p abuf)))
+          (with-current-buffer abuf (omnidiff-dual--expand-fold-at (point))))))
+    (omnidiff-dual--position-after-diff
+     session stops preserve-cursor initial-side initial-line)
+    (when (omnidiff-dual--link-map-active-p session)
+      (omnidiff-dual--sync-pane-chrome session)
+      (omnidiff-dual--prepare-link-map session))
+    (run-hooks 'omnidiff-dual-after-diff-hook)))
+
+(defun omnidiff-dual--snapshot-paths (session &optional tmpdir)
+  "Return `(BEFORE-FILE AFTER-FILE TEMP-FILES B-BOM A-BOM)' for SESSION."
+  (let* ((bp (omnidiff-dual--session-before-pane session))
+         (ap (omnidiff-dual--session-after-pane session))
+         (bb (omnidiff-dual--pane-buf bp)) (ab (omnidiff-dual--pane-buf ap))
+         (bpath (omnidiff-dual--pane-path bp)) (apath (omnidiff-dual--pane-path ap))
+         (bbom (omnidiff-dual--pane-has-bom bp)) (abom (omnidiff-dual--pane-has-bom ap))
+         (hint (or (omnidiff-dual--session-display-path session) apath bpath "file"))
+         (disk-ok-p (lambda (p b)
+                      (and (stringp p)
+                           (or (string= p "/dev/null")
+                               (and (file-exists-p p)
+                                    (or (not (buffer-live-p b))
+                                        (not (buffer-modified-p b))))))))
+         (bdok (funcall disk-ok-p bpath bb))
+         (adok (funcall disk-ok-p apath ab))
+         temps)
+    (when (and bbom abom)
+      (when (and (not adok) bdok (not (string= bpath "/dev/null"))
+                 (buffer-live-p bb) (not (omnidiff-dual--buffer-starts-with-bom-p bb)))
+        (setq bdok nil))
+      (when (and (not bdok) adok (not (string= apath "/dev/null"))
+                 (buffer-live-p ab) (not (omnidiff-dual--buffer-starts-with-bom-p ab)))
+        (setq adok nil)))
+    (cl-flet ((snap (buf path bom dok)
+                (cond (dok (cons path (and (not (string= path "/dev/null")) bom)))
+                      ((buffer-live-p buf)
+                       (let ((f (omnidiff-engine-write-temp-for-buffer
+                                 buf (or tmpdir (omnidiff-dual--ensure-tmpdir session)) hint)))
+                         (push f temps)
+                         (cons f (omnidiff-dual--buffer-starts-with-bom-p buf))))
+                      (t (cons "/dev/null" nil)))))
+      (condition-case err
+          (let ((bs (snap bb bpath bbom bdok))
+                (as (snap ab apath abom adok)))
+            (list (car bs) (car as) temps (cdr bs) (cdr as)))
+        (error (omnidiff-dual--delete-temp-files temps)
+               (signal (car err) (cdr err)))))))
+
+(defun omnidiff-dual-session-snapshot-paths (session &optional tmpdir)
+  "Return `(BEFORE-FILE AFTER-FILE TEMP-FILES)' for invoking `omnidiff'."
+  (seq-take (omnidiff-dual--snapshot-paths session tmpdir) 3))
+
 (defun omnidiff-dual--refresh-async (session)
   "Asynchronously re-run `omnidiff --mode json' for SESSION preserving cursor."
-  (let ((bb (omnidiff-dual-session-before-buf session)) (ab (omnidiff-dual-session-after-buf session)))
-    (when (and (memq session omnidiff-dual--sessions) (buffer-live-p bb) (buffer-live-p ab))
-      (od--ws session (request-seq active-proc preset whole-updates paint-reindent-moves)
-        (let ((seq (cl-incf request-seq)) (bt (buffer-chars-modified-tick bb)) (at (buffer-chars-modified-tick ab)))
-          (when (and active-proc (process-live-p active-proc)) (delete-process active-proc))
-          (pcase-let* ((`(,bf ,af ,temps ,bbom ,abom) (od--snapshot-paths session)))
-            (setf active-proc
-                  (condition-case err
-                      (omnidiff-engine-run-pair-async
-                       bf af (lambda (nd) (od--del-temps temps)
-                               (when (and (memq session omnidiff-dual--sessions) (= seq request-seq) (buffer-live-p bb) (buffer-live-p ab)
-                                          (eq bb (omnidiff-dual-session-before-buf session)) (eq ab (omnidiff-dual-session-after-buf session)))
-                                 (setf active-proc nil)
-                                 (if (and (= bt (buffer-chars-modified-tick bb)) (= at (buffer-chars-modified-tick ab)))
-                                     (omnidiff-dual--apply-diff session nd t nil nil bbom abom) (omnidiff-dual--refresh-async session))))
-                       :preset preset :whole-updates whole-updates :paint-reindent-moves paint-reindent-moves
-                       :error-callback (lambda (msg) (od--del-temps temps)
-                                         (when (and (memq session omnidiff-dual--sessions) (= seq request-seq)) (setf active-proc nil) (message "OmniDiff refresh failed: %s" msg))))
-                    (error (od--del-temps temps) (signal (car err) (cdr err)))))))))))
+  (let ((bb (omnidiff-dual-session-before-buf session))
+        (ab (omnidiff-dual-session-after-buf session)))
+    (when (and (memq session omnidiff-dual--sessions)
+               (buffer-live-p bb) (buffer-live-p ab))
+      (let ((seq (cl-incf (omnidiff-dual--session-request-seq session)))
+            (bt (buffer-chars-modified-tick bb))
+            (at (buffer-chars-modified-tick ab))
+            (proc (omnidiff-dual--session-active-proc session)))
+        (when (and proc (process-live-p proc)) (delete-process proc))
+        (pcase-let* ((`(,bf ,af ,temps ,bbom ,abom)
+                      (omnidiff-dual--snapshot-paths session)))
+          (setf (omnidiff-dual--session-active-proc session)
+                (condition-case err
+                    (omnidiff-engine-run-pair-async
+                     bf af
+                     (lambda (nd)
+                       (omnidiff-dual--delete-temp-files temps)
+                       (when (and (memq session omnidiff-dual--sessions)
+                                  (= seq (omnidiff-dual--session-request-seq session))
+                                  (buffer-live-p bb) (buffer-live-p ab)
+                                  (eq bb (omnidiff-dual-session-before-buf session))
+                                  (eq ab (omnidiff-dual-session-after-buf session)))
+                         (setf (omnidiff-dual--session-active-proc session) nil)
+                         (if (and (= bt (buffer-chars-modified-tick bb))
+                                  (= at (buffer-chars-modified-tick ab)))
+                             (omnidiff-dual--apply-diff session nd t nil nil bbom abom)
+                           (omnidiff-dual--refresh-async session))))
+                     :preset (omnidiff-dual--session-preset session)
+                     :whole-updates (omnidiff-dual--session-whole-updates session)
+                     :paint-reindent-moves (omnidiff-dual--session-paint-reindent-moves session)
+                     :error-callback
+                     (lambda (msg)
+                       (omnidiff-dual--delete-temp-files temps)
+                       (when (and (memq session omnidiff-dual--sessions)
+                                  (= seq (omnidiff-dual--session-request-seq session)))
+                         (setf (omnidiff-dual--session-active-proc session) nil)
+                         (message "OmniDiff refresh failed: %s" msg))))
+                  (error (omnidiff-dual--delete-temp-files temps)
+                         (signal (car err) (cdr err))))))))))
 
-;;; Live edit hooks & session teardown
 (defun omnidiff-dual--on-after-save ()
   "Track save mutation and recompute overlays for editable AFTER buffer."
-  (when-let* ((s (omnidiff-dual-active-session)) (_ (eq omnidiff-dual--side 'after)))
-    (setf (od--s s mutated-p) t (od--p (od--s s after-pane) has-bom) (od--buf-bom-stripped-p (current-buffer)))
-    (when (memq omnidiff-dual-live-update '(on-save idle)) (omnidiff-dual--cancel-timer s 'live) (omnidiff-dual--refresh-async s))))
-(defun od--on-after-change (beg _end _len)
-  (when-let* ((s (omnidiff-dual-active-session)))
-    (od--ws s (editing-p mutated-p sync-cache live-timer)
-      (when (and (eq omnidiff-dual--side 'after) editing-p)
-        (when (od--s s inspect-index) (omnidiff-dual--clear-inspection s))
-        (setf mutated-p t)
-        (when (and sync-cache (integerp (plist-get sync-cache :bol)) (< beg (plist-get sync-cache :bol))) (plist-put sync-cache :bol nil))
-        (when (eq omnidiff-dual-live-update 'idle)
-          (omnidiff-dual--cancel-timer s 'live)
-          (setf live-timer (run-with-idle-timer
-                            (max 0.05 omnidiff-dual-live-delay) nil
-                            (lambda (sess)
-                              (when (omnidiff-dual--session-p sess)
-                                (setf (od--s sess live-timer) nil)
-                                (when (and (memq sess omnidiff-dual--sessions) (od--s sess editing-p)
-                                           (buffer-live-p (omnidiff-dual-session-before-buf sess)) (buffer-live-p (omnidiff-dual-session-after-buf sess)))
-                                  (omnidiff-dual--refresh-async sess)))) s)))))))
-(defun od--teardown (session &optional dying-buf restore-windows)
-  (od--ws session (tearing-down-p active-proc before-pane after-pane tmpdir saved-winconf saved-winconf-tab created-tab-p created-tab-frame created-tab-id)
-    (unless tearing-down-p
-      (setf tearing-down-p t omnidiff-dual--sessions (delq session omnidiff-dual--sessions))
-      (omnidiff-dual--clear-inspection session)
-      (omnidiff-dual--cancel-timer session 'live) (omnidiff-dual--teardown-bridge session)
-      (when (and active-proc (process-live-p active-proc)) (delete-process active-proc))
-      (setf active-proc nil) (omnidiff-dual--clear-focus-overlays session)
-      (let* ((wcf (and (window-configuration-p saved-winconf) (window-configuration-frame saved-winconf)))
-             (marker (and saved-winconf-tab (cons 'omnidiff-dual-winconf-id saved-winconf-tab))) (td tmpdir) (same-tab t))
-        (od--detach-pane before-pane dying-buf) (od--detach-pane after-pane dying-buf) (setf tmpdir nil)
-        (when (and td (file-directory-p td)) (ignore-errors (delete-directory td t)))
-        (when (and marker (frame-live-p wcf) (bound-and-true-p tab-bar-mode))
-          (ignore-errors (let* ((tabs (tab-bar-tabs wcf)) (cur (assq 'current-tab tabs)))
-                           (setq same-tab (and cur (member marker (cdr cur)) t)) (dolist (tab tabs) (setcdr tab (delete marker (cdr tab)))))))
-        (when restore-windows
-          (cond (created-tab-p
-                 (let ((fr (if (frame-live-p created-tab-frame) created-tab-frame (selected-frame))))
-                   (when (frame-live-p fr)
-                     (ignore-errors (let* ((tabs (tab-bar-tabs fr)) (idx (and created-tab-id (cl-position-if (lambda (tab) (eql (alist-get 'omnidiff-dual-tab-id (cdr tab)) created-tab-id)) tabs))))
-                                      (when (and idx (> (length tabs) 1)) (with-selected-frame fr (tab-bar-close-tab (1+ idx)))))))))
-                ((and (window-configuration-p saved-winconf) (eq (selected-frame) wcf) same-tab) (ignore-errors (set-window-configuration saved-winconf)))))
-        (ignore-errors (omnidiff-dual--invoke-callback session :on-quit))))))
-(cl-defun omnidiff-dual-close (&optional session (restore-windows t)) "Close dual SESSION cleanly."
-  (when-let* ((ts (or session (omnidiff-dual-active-session)))) (when (omnidiff-dual--session-p ts) (od--teardown ts nil restore-windows))))
-(defun od--on-kill-buf () (when-let* ((s (omnidiff-dual-active-session))) (unless (od--s s tearing-down-p) (od--teardown s (current-buffer) nil))))
-(defun od--on-mode-change () (when-let* ((s (omnidiff-dual-active-session))) (unless (od--s s tearing-down-p) (od--teardown s nil nil))))
+  (when-let* ((s (omnidiff-dual-active-session))
+              (_ (eq omnidiff-dual--side 'after)))
+    (setf (omnidiff-dual--session-mutated-p s) t
+          (omnidiff-dual--pane-has-bom (omnidiff-dual--session-after-pane s))
+          (omnidiff-dual--buf-bom-stripped-p (current-buffer)))
+    (when (memq omnidiff-dual-live-update '(on-save idle))
+      (omnidiff-dual--cancel-timer s 'live)
+      (omnidiff-dual--refresh-async s))))
 
-;;; Navigation & interactive commands
-(defun od--step-change (session forward-p)
-  (od--ws session (stops active-side alignment nav-callbacks last-jump)
-    (if (null stops) (progn (message "No changes in this diff") nil)
-      (let* ((len (length stops)) (side (or omnidiff-dual--side active-side)) (pane (omnidiff-dual--pane session side)) (buf (od--p pane buf))
-             (rc (omnidiff-dual--point-to-row-byte-col buf (od--p pane line-starts) (with-current-buffer buf (point)) (od--p pane lines-tick)))
-             (cur (omnidiff-dual--find-stop-at session side (car rc) (cdr rc))) wrapped
-             (tidx (if cur (let ((i (od--st cur index)))
-                             (if forward-p (if (>= i len) (progn (setq wrapped 'first) 1) (1+ i)) (if (<= i 1) (progn (setq wrapped 'last) len) (1- i))))
-                     (let* ((r (car rc)) (c (cdr rc)) (ck (if (eq side 'after) (list r (omnidiff-engine-map-row alignment 'after r) c) (list (omnidiff-engine-map-row alignment 'before r) r c)))
-                            (ap (cl-position-if (lambda (st) (omnidiff-engine-stop-key-less-p ck (omnidiff-engine-stop-sort-key st alignment))) stops)))
-                       (if forward-p (if ap (1+ ap) (setq wrapped 'first) 1) (cond ((null ap) len) ((= ap 0) (setq wrapped 'last) len) (t ap))))))
-             (target (nth (1- tidx) stops)) (ft (plist-get nav-callbacks :file-total)))
-        (setf last-jump nil) (omnidiff-dual--goto-stop session target t)
-        (when wrapped (message "Wrapped to %s change (%d/%d)%s" (if (eq wrapped 'first) "first" "last") tidx len
-                               (if (and (integerp ft) (> ft 1)) (if (eq wrapped 'first) " — ] for next file" " — [ for previous file") "")))
+(defun omnidiff-dual--on-after-change (beg _end _len)
+  "Mark session mutated and schedule idle refresh after live edits at BEG."
+  (when-let* ((s (omnidiff-dual-active-session)))
+    (when (and (eq omnidiff-dual--side 'after) (omnidiff-dual--session-editing-p s))
+      (when (omnidiff-dual--session-inspect-index s)
+        (omnidiff-dual--clear-inspection s))
+      (setf (omnidiff-dual--session-mutated-p s) t)
+      (let ((sc (omnidiff-dual--session-sync-cache s)))
+        (when (and sc (integerp (plist-get sc :bol)) (< beg (plist-get sc :bol)))
+          (plist-put sc :bol nil)))
+      (when (eq omnidiff-dual-live-update 'idle)
+        (omnidiff-dual--cancel-timer s 'live)
+        (setf (omnidiff-dual--session-live-timer s)
+              (run-with-idle-timer
+               (max 0.05 omnidiff-dual-live-delay) nil
+               (lambda (sess)
+                 (when (omnidiff-dual--session-p sess)
+                   (setf (omnidiff-dual--session-live-timer sess) nil)
+                   (when (and (memq sess omnidiff-dual--sessions)
+                              (omnidiff-dual--session-editing-p sess)
+                              (buffer-live-p (omnidiff-dual-session-before-buf sess))
+                              (buffer-live-p (omnidiff-dual-session-after-buf sess)))
+                     (omnidiff-dual--refresh-async sess))))
+               s))))))
+
+(defun omnidiff-dual--restore-windows (wr)
+  "Restore saved window configuration or close created tab recorded in WR."
+  (let* ((wconf (omnidiff-dual--winrestore-saved-winconf wr))
+         (wtab (omnidiff-dual--winrestore-saved-winconf-tab wr))
+         (wcf (and (window-configuration-p wconf) (window-configuration-frame wconf)))
+         (marker (and wtab (cons 'omnidiff-dual-winconf-id wtab)))
+         (same-tab t))
+    (when (and marker (frame-live-p wcf) (bound-and-true-p tab-bar-mode))
+      (ignore-errors
+        (let* ((tabs (tab-bar-tabs wcf))
+               (cur (assq 'current-tab tabs)))
+          (setq same-tab (and cur (member marker (cdr cur)) t))
+          (dolist (tab tabs)
+            (setcdr tab (delete marker (cdr tab)))))))
+    (cond
+     ((omnidiff-dual--winrestore-created-tab-p wr)
+      (let* ((cfr (omnidiff-dual--winrestore-created-tab-frame wr))
+             (cid (omnidiff-dual--winrestore-created-tab-id wr))
+             (fr (if (frame-live-p cfr) cfr (selected-frame))))
+        (when (frame-live-p fr)
+          (ignore-errors
+            (let* ((tabs (tab-bar-tabs fr))
+                   (idx (and cid
+                             (cl-position-if
+                              (lambda (tab)
+                                (eql (alist-get 'omnidiff-dual-tab-id (cdr tab)) cid))
+                              tabs))))
+              (when (and idx (> (length tabs) 1))
+                (with-selected-frame fr (tab-bar-close-tab (1+ idx)))))))))
+     ((and (window-configuration-p wconf) (eq (selected-frame) wcf) same-tab)
+      (ignore-errors (set-window-configuration wconf))))))
+
+(defun omnidiff-dual--teardown (session &optional dying-buf restore-windows)
+  "Tear down SESSION, releasing buffers, timers, processes, and temp dirs."
+  (unless (omnidiff-dual--session-tearing-down-p session)
+    (setf (omnidiff-dual--session-tearing-down-p session) t
+          omnidiff-dual--sessions (delq session omnidiff-dual--sessions))
+    (omnidiff-dual--clear-inspection session)
+    (omnidiff-dual--cancel-timer session 'live)
+    (omnidiff-dual--teardown-bridge session)
+    (when-let* ((proc (omnidiff-dual--session-active-proc session)))
+      (when (process-live-p proc) (delete-process proc))
+      (setf (omnidiff-dual--session-active-proc session) nil))
+    (omnidiff-dual--clear-focus-overlays session)
+    (let ((td (omnidiff-dual--session-tmpdir session)))
+      (omnidiff-dual--detach-pane (omnidiff-dual--session-before-pane session) dying-buf)
+      (omnidiff-dual--detach-pane (omnidiff-dual--session-after-pane session) dying-buf)
+      (setf (omnidiff-dual--session-tmpdir session) nil)
+      (when (and td (file-directory-p td))
+        (ignore-errors (delete-directory td t))))
+    (when restore-windows
+      (omnidiff-dual--restore-windows (omnidiff-dual--session-winrestore session)))
+    (ignore-errors (omnidiff-dual--invoke-callback session :on-quit))))
+
+(cl-defun omnidiff-dual-close (&optional session (restore-windows t))
+  "Close dual SESSION cleanly."
+  (when-let* ((ts (or session (omnidiff-dual-active-session))))
+    (when (omnidiff-dual--session-p ts)
+      (omnidiff-dual--teardown ts nil restore-windows))))
+
+(defun omnidiff-dual--on-kill-buffer ()
+  "Tear down active Dual session when one of its attached buffers is killed."
+  (when-let* ((s (omnidiff-dual-active-session)))
+    (unless (omnidiff-dual--session-tearing-down-p s)
+      (omnidiff-dual--teardown s (current-buffer) nil))))
+
+(defun omnidiff-dual--on-mode-change ()
+  "Tear down active Dual session when an attached buffer changes major mode."
+  (when-let* ((s (omnidiff-dual-active-session)))
+    (unless (omnidiff-dual--session-tearing-down-p s)
+      (omnidiff-dual--teardown s nil nil))))
+
+(defun omnidiff-dual--step-change (session forward-p)
+  "Jump to the next (FORWARD-P) or previous change stop in SESSION."
+  (let ((stops (omnidiff-dual--session-stops session)))
+    (if (null stops)
+        (progn (message "No changes in this diff") nil)
+      (let* ((len (length stops))
+             (side (or omnidiff-dual--side (omnidiff-dual--session-active-side session)))
+             (pane (omnidiff-dual--pane session side))
+             (buf (omnidiff-dual--pane-buf pane))
+             (align (omnidiff-dual--session-alignment session))
+             (rc (omnidiff-dual--point-to-row-byte-col
+                  buf (omnidiff-dual--pane-line-starts pane)
+                  (with-current-buffer buf (point))
+                  (omnidiff-dual--pane-lines-tick pane)))
+             (cur (omnidiff-dual--find-stop-at session side (car rc) (cdr rc)))
+             wrapped
+             (tidx (if cur
+                       (let ((i (omnidiff-change-stop-index cur)))
+                         (if forward-p
+                             (if (>= i len) (progn (setq wrapped 'first) 1) (1+ i))
+                           (if (<= i 1) (progn (setq wrapped 'last) len) (1- i))))
+                     (let* ((r (car rc)) (c (cdr rc))
+                            (ck (if (eq side 'after)
+                                    (list r (omnidiff-engine-map-row align 'after r) c)
+                                  (list (omnidiff-engine-map-row align 'before r) r c)))
+                            (ap (cl-position-if
+                                 (lambda (st)
+                                   (omnidiff-engine-stop-key-less-p
+                                    ck (omnidiff-engine-stop-sort-key st align)))
+                                 stops)))
+                       (if forward-p
+                           (if ap (1+ ap) (setq wrapped 'first) 1)
+                         (cond ((null ap) len)
+                               ((= ap 0) (setq wrapped 'last) len)
+                               (t ap))))))
+             (target (omnidiff-dual--nth-stop session tidx))
+             (ft (plist-get (omnidiff-dual--session-nav-callbacks session) :file-total)))
+        (setf (omnidiff-dual--session-last-jump session) nil)
+        (omnidiff-dual--goto-stop session target t)
+        (when wrapped
+          (message "Wrapped to %s change (%d/%d)%s"
+                   (if (eq wrapped 'first) "first" "last") tidx len
+                   (if (and (integerp ft) (> ft 1))
+                       (if (eq wrapped 'first)
+                           " — ] for next file"
+                         " — [ for previous file")
+                     "")))
         target))))
+
 (defun omnidiff-dual-jump-counterpart ()
   "Expand fold banner at point, or jump to counterpart in the opposite pane."
   (interactive)
-  (let ((s (od--req)))
-    (if (od--expand (point)) (progn (message "Expanded fold") 'expanded-fold)
-      (od--ws s (active-side alignment last-jump)
-        (let* ((side (or omnidiff-dual--side active-side)) (other (od--other side)) (p (omnidiff-dual--pane s side)) (op (omnidiff-dual--pane s other))
-               (ob (od--p op buf)) (ost (od--p op line-starts)) (otk (od--p op lines-tick)) (pos (point))
-               (rc (omnidiff-dual--point-to-row-byte-col (od--p p buf) (od--p p line-starts) pos (od--p p lines-tick)))
-               (row (car rc)) (bcol (cdr rc)) (hk (omnidiff-engine-hunk-at (od--sjson s side) row bcol)) (ds other) dp (rec t))
-          (cond ((and last-jump (eq side (nth 2 last-jump)) (= pos (nth 3 last-jump))) (setq ds (nth 0 last-jump) dp (nth 1 last-jump) rec nil))
-                (hk (let* ((stop (omnidiff-dual--find-stop-at s side row bcol (od--h hk operation)))
-                           (cp (omnidiff-dual--target-at-row s side hk row stop)))
-                      (setq dp (omnidiff-dual--row-byte-col-to-point ob ost (od--r cp start-row) (od--r cp start-col) otk))))
-                (t (setq dp (omnidiff-dual--row-byte-col-to-point ob ost (omnidiff-engine-map-row alignment side row) 0 otk))))
-          (when (and dp (buffer-live-p (omnidiff-dual--side-buf s ds)))
-            (setf last-jump (when rec (list side pos ds dp))) (omnidiff-dual--focus-side s ds)
-            (with-current-buffer (omnidiff-dual--side-buf s ds) (od--expand dp) (goto-char dp) (ignore-errors (recenter)))
-            (omnidiff-dual--sync-focus-and-counterpart s nil t t) (cons ds dp)))))))
-(defun omnidiff-dual-switch-pane () "Switch focus to the opposite pane (or flip side in single layout)." (interactive)
-  (let* ((s (od--req)) (next (od--other (or omnidiff-dual--side (od--s s active-side)))))
-    (omnidiff-dual--focus-side s next) (omnidiff-dual--sync-focus-and-counterpart s nil nil) next))
-(od--def-cmds
- (cmd next-change "Jump to the next semantic change stop across both panes." (od--step-change (od--req) t))
- (cmd prev-change "Jump to the previous semantic change stop across both panes." (od--step-change (od--req) nil))
- (cmd refresh "Refresh the current comparison, including Git revisions when linked."
-      (let ((s (od--req)))
-        (if (and (not (od--s s editing-p)) (plist-get (od--s s nav-callbacks) :refresh))
-            (omnidiff-dual--invoke-callback s :refresh)
-          (omnidiff-dual--refresh-async s))))
- (cmd quit "Close the current OmniDiff dual viewer session cleanly." (omnidiff-dual-close (od--req) t))
- (cmd cycle-preset "Cycle verbosity preset (`minimal' -> `full' -> `default') and recompute."
-      (let* ((s (od--req)) (n (pcase (od--s s preset) ('minimal 'full) ('full 'default) (_ 'minimal))))
-        (setf (od--s s preset) n) (omnidiff-dual--refresh-headers s) (omnidiff-dual--refresh-async s) (message "OmniDiff preset: %s" n) n))
- (cmd toggle-link-map-moves "Toggle visibility of `move' arcs in the SVG link map."
-      (setq omnidiff-dual-link-map-show-moves (not omnidiff-dual-link-map-show-moves))
-      (omnidiff-dual--refresh-link-maps)
-      (message "OmniDiff link map moves: %s" (if omnidiff-dual-link-map-show-moves "on" "off"))
-      omnidiff-dual-link-map-show-moves)
- (cb next-file :next-file "No next file callback configured" "Step to the next file via `:next-file' callback.")
- (cb prev-file :prev-file "No previous file callback configured" "Step to the previous file via `:prev-file' callback.")
- (cb open-overview :open-overview "No overview callback configured" "Open multi-file overview via `:open-overview' callback.")
- (cmd stage-file "Stage the entire file via the session's `:stage-file' callback."
-      (omnidiff-dual--review-action :stage-file "Staging this file"))
- (cmd unstage-file "Unstage the entire file via the session's `:unstage-file' callback."
-      (omnidiff-dual--review-action :unstage-file "Unstaging this file"))
- (cmd review-hunk "Return to the corresponding Magit hunk for review, without staging."
-      (omnidiff-dual--review-action :review-hunk "Reviewing this hunk in Magit"))
- (tog toggle-fold fold-unchanged "unchanged folding" "Toggle folding of unchanged line runs in both panes."
-      (od--ss session sync-cache nil link-map-cache-key nil) (cl-incf (od--s session fold-rev))
-      (omnidiff-dual--apply-folds session) (when (od--lm-active-p session) (omnidiff-dual--schedule-link-map-update session 0)))
- (tog toggle-whole-updates whole-updates "--whole-updates" "Toggle `--whole-updates' and recompute overlays."
-      (omnidiff-dual--refresh-headers session) (omnidiff-dual--refresh-async session))
- (tog toggle-paint-reindent-moves paint-reindent-moves "--paint-reindent-moves" "Toggle `--paint-reindent-moves' and recompute."
-      (omnidiff-dual--refresh-headers session) (omnidiff-dual--refresh-async session))
- (tog toggle-syntax show-syntax "syntax highlighting" "Toggle native `font-lock-mode' syntax highlighting on both panes."
-      (dolist (side '(before after))
-        (od--wp (omnidiff-dual--pane session side) (buf owns-buf-p)
-          (when (buffer-live-p buf)
-            (with-current-buffer buf
-              (if next (when (or (not owns-buf-p) (<= (buffer-size) omnidiff-dual-syntax-max-bytes)) (ignore-errors (font-lock-mode 1) (when noninteractive (font-lock-ensure))))
-                (ignore-errors (font-lock-mode -1) (font-lock-unfontify-buffer))))))))
- (tog toggle-counterpart-highlight show-cross-highlight "counterpart highlight" "Toggle counterpart cross-highlight overlays."
-      (setf (od--s session sync-cache) nil) (omnidiff-dual--sync-focus-and-counterpart session nil nil))
- (tog toggle-minimap show-minimap "minimap" "Toggle the header-line change-distribution minimap." (omnidiff-dual--refresh-headers session)))
-(defun omnidiff-dual-toggle-reviewed () "Toggle reviewed status for the current file in the linked Overview buffer." (interactive)
-  (let* ((s (od--req)) (nav (od--s s nav-callbacks)))
-    (unless (functionp (plist-get nav :toggle-reviewed)) (user-error "Review tracking requires a linked multi-file Overview session"))
-    (let* ((disp (or (od--s s display-path) "file")) (st (omnidiff-dual--invoke-callback s :toggle-reviewed))
-           (pfn (plist-get nav :review-progress)) (prog (when (functionp pfn) (funcall pfn))) (rev (or (car-safe prog) 0)) (tot (or (cdr-safe prog) 0)))
-      (if st (let ((mv (when (functionp (plist-get nav :next-unreviewed)) (omnidiff-dual--invoke-callback s :next-unreviewed))))
-               (omnidiff-dual--refresh-headers s)
-               (cond (mv (message "Reviewed %s (%d/%d) · next: %s" disp rev tot
-                                  (if (stringp mv) mv (or (od--s s display-path) ""))))
-                     ((< rev tot) (message "Reviewed %s (%d/%d) · O: review remaining files in Overview" disp rev tot))
-                     (t (message "All files reviewed (%d/%d)" rev tot))))
-        (omnidiff-dual--refresh-headers s) (message "Unmarked %s (%d/%d reviewed)" disp rev tot)) st)))
-(defun omnidiff-dual-toggle-link-map () "Toggle the center SVG Bezier link map between dual panes." (interactive)
-  (let* ((s (od--req)) (n (not (od--s s show-link-map))))
-    (od--ss s show-link-map n link-map-cache-key nil)
-    (omnidiff-dual--apply-layout s) (omnidiff-dual--apply-side-overlays s 'after)
-    (message "OmniDiff link map: %s%s" (if n "on" "off")
-             (cond ((not n) "") ((not (omnidiff-dual--link-map-capable-p)) " (requires GUI with SVG)")
-                   ((not (eq (od--eff-layout s) 'dual)) " (active in dual layout)") (t ""))) n))
-(defun omnidiff-dual-toggle-edit () "Toggle live edit mode on the editable AFTER buffer." (interactive)
-  (let* ((s (od--req)) (ab (omnidiff-dual-session-after-buf s)))
-    (unless (and (od--s s editable-after-p) (buffer-live-p ab)) (user-error "AFTER pane is not backed by an editable buffer"))
-    (od--ws s (editing-p sync-cache)
-      (let ((on (not editing-p)))
-        (unless on (omnidiff-dual--cancel-timer s 'live)) (setf editing-p on sync-cache nil) (when on (omnidiff-dual--focus-side s 'after))
-        (with-current-buffer ab
-          (if on (progn (omnidiff-dual-mode -1) (setq buffer-read-only nil) (omnidiff-dual-edit-mode 1)
-                        (add-hook 'after-save-hook #'omnidiff-dual--on-after-save nil t) (add-hook 'after-change-functions #'od--on-after-change nil t))
-            (remove-hook 'after-change-functions #'od--on-after-change t) (omnidiff-dual-edit-mode -1) (setq buffer-read-only t) (omnidiff-dual-mode 1)))
-        (omnidiff-dual--refresh-headers s) (unless on (omnidiff-dual--refresh-async s))
-        (message "%s" (if on "OmniDiff live edit mode (C-c C-c to return to review)" "OmniDiff review mode")) on))))
+  (let ((s (omnidiff-dual--require-session)))
+    (if (omnidiff-dual--expand-fold-at (point))
+        (progn (message "Expanded fold") 'expanded-fold)
+      (let* ((side (or omnidiff-dual--side (omnidiff-dual--session-active-side s)))
+             (other (omnidiff-dual--other-side side))
+             (p (omnidiff-dual--pane s side))
+             (op (omnidiff-dual--pane s other))
+             (ob (omnidiff-dual--pane-buf op))
+             (ost (omnidiff-dual--pane-line-starts op))
+             (otk (omnidiff-dual--pane-lines-tick op))
+             (pos (point))
+             (rc (omnidiff-dual--point-to-row-byte-col
+                  (omnidiff-dual--pane-buf p)
+                  (omnidiff-dual--pane-line-starts p)
+                  pos
+                  (omnidiff-dual--pane-lines-tick p)))
+             (row (car rc)) (bcol (cdr rc))
+             (hk (omnidiff-engine-hunk-at (omnidiff-dual--side-json s side) row bcol))
+             (lj (omnidiff-dual--session-last-jump s))
+             (ds other) dp (rec t))
+        (cond
+         ((and lj (eq side (nth 2 lj)) (= pos (nth 3 lj)))
+          (setq ds (nth 0 lj) dp (nth 1 lj) rec nil))
+         (hk
+          (let* ((stop (omnidiff-dual--find-stop-at
+                        s side row bcol (omnidiff-json-hunk-operation hk)))
+                 (cp (omnidiff-dual--target-at-row s side hk row stop)))
+            (setq dp (omnidiff-dual--row-byte-col-to-point
+                      ob ost (omnidiff-json-range-start-row cp)
+                      (omnidiff-json-range-start-col cp) otk))))
+         (t
+          (setq dp (omnidiff-dual--row-byte-col-to-point
+                    ob ost
+                    (omnidiff-engine-map-row (omnidiff-dual--session-alignment s) side row)
+                    0 otk))))
+        (when (and dp (buffer-live-p (omnidiff-dual--side-buf s ds)))
+          (setf (omnidiff-dual--session-last-jump s) (when rec (list side pos ds dp)))
+          (omnidiff-dual--focus-side s ds)
+          (with-current-buffer (omnidiff-dual--side-buf s ds)
+            (omnidiff-dual--expand-fold-at dp)
+            (goto-char dp)
+            (ignore-errors (recenter)))
+          (omnidiff-dual--sync-focus-and-counterpart s nil t t)
+          (cons ds dp))))))
 
-;;; Semantic change-stop revert & undo
+(defun omnidiff-dual-switch-pane ()
+  "Switch focus to the opposite pane (or flip side in single layout)."
+  (interactive)
+  (let* ((s (omnidiff-dual--require-session))
+         (next (omnidiff-dual--other-side
+                (or omnidiff-dual--side (omnidiff-dual--session-active-side s)))))
+    (omnidiff-dual--focus-side s next)
+    (omnidiff-dual--sync-focus-and-counterpart s nil nil)
+    next))
+
+(defun omnidiff-dual-next-change ()
+  "Jump to the next semantic change stop across both panes."
+  (interactive)
+  (omnidiff-dual--step-change (omnidiff-dual--require-session) t))
+
+(defun omnidiff-dual-prev-change ()
+  "Jump to the previous semantic change stop across both panes."
+  (interactive)
+  (omnidiff-dual--step-change (omnidiff-dual--require-session) nil))
+
+(defun omnidiff-dual-refresh ()
+  "Refresh the current comparison, including Git revisions when linked."
+  (interactive)
+  (let ((s (omnidiff-dual--require-session)))
+    (if (and (not (omnidiff-dual--session-editing-p s))
+             (plist-get (omnidiff-dual--session-nav-callbacks s) :refresh))
+        (omnidiff-dual--invoke-callback s :refresh)
+      (omnidiff-dual--refresh-async s))))
+
+(defun omnidiff-dual-quit ()
+  "Close the current OmniDiff dual viewer session cleanly."
+  (interactive)
+  (omnidiff-dual-close (omnidiff-dual--require-session) t))
+
+(defun omnidiff-dual-cycle-preset ()
+  "Cycle verbosity preset (`minimal' -> `full' -> `default') and recompute."
+  (interactive)
+  (let* ((s (omnidiff-dual--require-session))
+         (next (pcase (omnidiff-dual--session-preset s)
+                 ('minimal 'full)
+                 ('full 'default)
+                 (_ 'minimal))))
+    (setf (omnidiff-dual--session-preset s) next)
+    (omnidiff-dual--refresh-headers s)
+    (omnidiff-dual--refresh-async s)
+    (message "OmniDiff preset: %s" next)
+    next))
+
+(defun omnidiff-dual-toggle-link-map-moves ()
+  "Toggle visibility of `move' arcs in the SVG link map."
+  (interactive)
+  (setq omnidiff-dual-link-map-show-moves (not omnidiff-dual-link-map-show-moves))
+  (omnidiff-dual--refresh-link-maps)
+  (message "OmniDiff link map moves: %s"
+           (if omnidiff-dual-link-map-show-moves "on" "off"))
+  omnidiff-dual-link-map-show-moves)
+
+(defun omnidiff-dual-next-file ()
+  "Step to the next file via `:next-file' callback."
+  (interactive)
+  (omnidiff-dual--invoke-callback
+   (omnidiff-dual--require-session) :next-file "No next file callback configured"))
+
+(defun omnidiff-dual-prev-file ()
+  "Step to the previous file via `:prev-file' callback."
+  (interactive)
+  (omnidiff-dual--invoke-callback
+   (omnidiff-dual--require-session) :prev-file "No previous file callback configured"))
+
+(defun omnidiff-dual-open-overview ()
+  "Open multi-file overview via `:open-overview' callback."
+  (interactive)
+  (omnidiff-dual--invoke-callback
+   (omnidiff-dual--require-session) :open-overview "No overview callback configured"))
+
+(defun omnidiff-dual-stage-file ()
+  "Stage the entire file via the session's `:stage-file' callback."
+  (interactive)
+  (omnidiff-dual--review-action :stage-file "Staging this file"))
+
+(defun omnidiff-dual-unstage-file ()
+  "Unstage the entire file via the session's `:unstage-file' callback."
+  (interactive)
+  (omnidiff-dual--review-action :unstage-file "Unstaging this file"))
+
+(defun omnidiff-dual-review-hunk ()
+  "Return to the corresponding Magit hunk for review, without staging."
+  (interactive)
+  (omnidiff-dual--review-action :review-hunk "Reviewing this hunk in Magit"))
+
+(defun omnidiff-dual-toggle-fold ()
+  "Toggle folding of unchanged line runs in both panes."
+  (interactive)
+  (let* ((s (omnidiff-dual--require-session))
+         (next (not (omnidiff-dual--session-fold-unchanged s)))
+         (lm (omnidiff-dual--session-linkmap s)))
+    (setf (omnidiff-dual--session-fold-unchanged s) next
+          (omnidiff-dual--session-sync-cache s) nil
+          (omnidiff-linkmap--state-viewport-key lm) nil
+          (omnidiff-linkmap--state-base-cache lm) nil)
+    (cl-incf (omnidiff-dual--session-fold-rev s))
+    (omnidiff-dual--apply-folds s)
+    (when (omnidiff-dual--link-map-active-p s)
+      (omnidiff-dual--schedule-link-map-update s 0))
+    (message "OmniDiff unchanged folding: %s" (if next "on" "off"))
+    next))
+
+(defun omnidiff-dual-toggle-whole-updates ()
+  "Toggle `--whole-updates' and recompute overlays."
+  (interactive)
+  (let* ((s (omnidiff-dual--require-session))
+         (next (not (omnidiff-dual--session-whole-updates s))))
+    (setf (omnidiff-dual--session-whole-updates s) next)
+    (omnidiff-dual--refresh-headers s)
+    (omnidiff-dual--refresh-async s)
+    (message "OmniDiff --whole-updates: %s" (if next "on" "off"))
+    next))
+
+(defun omnidiff-dual-toggle-paint-reindent-moves ()
+  "Toggle `--paint-reindent-moves' and recompute."
+  (interactive)
+  (let* ((s (omnidiff-dual--require-session))
+         (next (not (omnidiff-dual--session-paint-reindent-moves s))))
+    (setf (omnidiff-dual--session-paint-reindent-moves s) next)
+    (omnidiff-dual--refresh-headers s)
+    (omnidiff-dual--refresh-async s)
+    (message "OmniDiff --paint-reindent-moves: %s" (if next "on" "off"))
+    next))
+
+(defun omnidiff-dual-toggle-syntax ()
+  "Toggle native `font-lock-mode' syntax highlighting on both panes."
+  (interactive)
+  (let* ((s (omnidiff-dual--require-session))
+         (next (not (omnidiff-dual--session-show-syntax s))))
+    (setf (omnidiff-dual--session-show-syntax s) next)
+    (dolist (side '(before after))
+      (let* ((pane (omnidiff-dual--pane s side))
+             (buf (omnidiff-dual--pane-buf pane)))
+        (when (buffer-live-p buf)
+          (with-current-buffer buf
+            (if next
+                (when (or (not (omnidiff-dual--pane-owns-buf-p pane))
+                          (<= (buffer-size) omnidiff-dual-syntax-max-bytes))
+                  (ignore-errors
+                    (font-lock-mode 1)
+                    (when noninteractive (font-lock-ensure))))
+              (ignore-errors (font-lock-mode -1) (font-lock-unfontify-buffer)))))))
+    (message "OmniDiff syntax highlighting: %s" (if next "on" "off"))
+    next))
+
+(defun omnidiff-dual-toggle-counterpart-highlight ()
+  "Toggle counterpart cross-highlight overlays."
+  (interactive)
+  (let* ((s (omnidiff-dual--require-session))
+         (next (not (omnidiff-dual--session-show-cross-highlight s))))
+    (setf (omnidiff-dual--session-show-cross-highlight s) next
+          (omnidiff-dual--session-sync-cache s) nil)
+    (omnidiff-dual--sync-focus-and-counterpart s nil nil)
+    (message "OmniDiff counterpart highlight: %s" (if next "on" "off"))
+    next))
+
+(defun omnidiff-dual-toggle-minimap ()
+  "Toggle the header-line change-distribution minimap."
+  (interactive)
+  (let* ((s (omnidiff-dual--require-session))
+         (next (not (omnidiff-dual--session-show-minimap s))))
+    (setf (omnidiff-dual--session-show-minimap s) next)
+    (omnidiff-dual--refresh-headers s)
+    (message "OmniDiff minimap: %s" (if next "on" "off"))
+    next))
+
+(defun omnidiff-dual-toggle-reviewed ()
+  "Toggle reviewed status for the current file in the linked Overview buffer."
+  (interactive)
+  (let* ((s (omnidiff-dual--require-session))
+         (nav (omnidiff-dual--session-nav-callbacks s)))
+    (unless (functionp (plist-get nav :toggle-reviewed))
+      (user-error "Review tracking requires a linked multi-file Overview session"))
+    (let* ((disp (or (omnidiff-dual--session-display-path s) "file"))
+           (st (omnidiff-dual--invoke-callback s :toggle-reviewed))
+           (pfn (plist-get nav :review-progress))
+           (prog (when (functionp pfn) (funcall pfn)))
+           (rev (or (car-safe prog) 0))
+           (tot (or (cdr-safe prog) 0)))
+      (if st
+          (let ((mv (when (functionp (plist-get nav :next-unreviewed))
+                      (omnidiff-dual--invoke-callback s :next-unreviewed))))
+            (omnidiff-dual--refresh-headers s)
+            (cond (mv (message "Reviewed %s (%d/%d) · next: %s" disp rev tot
+                               (if (stringp mv)
+                                   mv
+                                 (or (omnidiff-dual--session-display-path s) ""))))
+                  ((< rev tot)
+                   (message "Reviewed %s (%d/%d) · O: review remaining files in Overview"
+                            disp rev tot))
+                  (t (message "All files reviewed (%d/%d)" rev tot))))
+        (omnidiff-dual--refresh-headers s)
+        (message "Unmarked %s (%d/%d reviewed)" disp rev tot))
+      st)))
+
+(defun omnidiff-dual-toggle-link-map ()
+  "Toggle the center SVG Bezier link map between dual panes."
+  (interactive)
+  (let* ((s (omnidiff-dual--require-session))
+         (lm (omnidiff-dual--session-linkmap s))
+         (next (not (omnidiff-linkmap--state-show-p lm))))
+    (setf (omnidiff-linkmap--state-show-p lm) next
+          (omnidiff-linkmap--state-viewport-key lm) nil
+          (omnidiff-linkmap--state-base-cache lm) nil)
+    (omnidiff-dual--apply-layout s)
+    (omnidiff-dual--apply-side-overlays s 'after)
+    (message "OmniDiff link map: %s%s" (if next "on" "off")
+             (cond ((not next) "")
+                   ((not (omnidiff-dual--link-map-capable-p)) " (requires GUI with SVG)")
+                   ((not (eq (omnidiff-dual--effective-layout s) 'dual))
+                    " (active in dual layout)")
+                   (t "")))
+    next))
+
+(defun omnidiff-dual-toggle-edit ()
+  "Toggle live edit mode on the editable AFTER buffer."
+  (interactive)
+  (let* ((s (omnidiff-dual--require-session))
+         (ab (omnidiff-dual-session-after-buf s)))
+    (unless (and (omnidiff-dual--session-editable-after-p s) (buffer-live-p ab))
+      (user-error "AFTER pane is not backed by an editable buffer"))
+    (let ((on (not (omnidiff-dual--session-editing-p s))))
+      (unless on (omnidiff-dual--cancel-timer s 'live))
+      (setf (omnidiff-dual--session-editing-p s) on
+            (omnidiff-dual--session-sync-cache s) nil)
+      (when on (omnidiff-dual--focus-side s 'after))
+      (with-current-buffer ab
+        (if on
+            (progn
+              (omnidiff-dual-mode -1)
+              (setq buffer-read-only nil)
+              (omnidiff-dual-edit-mode 1)
+              (add-hook 'after-save-hook #'omnidiff-dual--on-after-save nil t)
+              (add-hook 'after-change-functions #'omnidiff-dual--on-after-change nil t))
+          (remove-hook 'after-change-functions #'omnidiff-dual--on-after-change t)
+          (omnidiff-dual-edit-mode -1)
+          (setq buffer-read-only t)
+          (omnidiff-dual-mode 1)))
+      (omnidiff-dual--refresh-headers s)
+      (unless on (omnidiff-dual--refresh-async s))
+      (message "%s" (if on
+                        "OmniDiff live edit mode (C-c C-c to return to review)"
+                      "OmniDiff review mode"))
+      on)))
+
+(defun omnidiff-dual--line-bounds (buf starts n r0 r1)
+  "Return `(BEG . END)' character bounds in BUF for rows R0..R1 without final NL."
+  (let* ((beg (aref starts r0))
+         (end (if (< (1+ r1) n)
+                  (1- (aref starts (1+ r1)))
+                (with-current-buffer buf
+                  (save-restriction
+                    (widen)
+                    (let ((pm (point-max)))
+                      (if (and (> pm beg) (eq (char-before pm) ?\n))
+                          (1- pm)
+                        pm)))))))
+    (cons beg (max beg end))))
+
+(defun omnidiff-dual--find-revert-stop (session side row bcol)
+  "Find the change stop at (SIDE, ROW, BCOL), or nearest stop covering ROW."
+  (or (omnidiff-dual--find-stop-at session side row bcol)
+      (let (best
+            (bd most-positive-fixnum))
+        (dolist (st (omnidiff-dual--session-stops session) best)
+          (let ((r (cond ((eq (omnidiff-change-stop-side st) side)
+                          (omnidiff-change-stop-range st))
+                         ((eq (omnidiff-change-stop-counterpart-side st) side)
+                          (omnidiff-change-stop-counterpart-range st)))))
+            (when-let* ((lr (omnidiff-engine-range-last-row r))
+                        (sr (omnidiff-json-range-start-row r))
+                        (_ (and (<= sr row) (<= row lr))))
+              (let ((d (if (= sr row)
+                           (abs (- (omnidiff-json-range-start-col r) bcol))
+                         0)))
+                (when (< d bd) (setq best st bd d)))))))))
+
+(defun omnidiff-dual--plan-unpaired-revert (session stop bb ab bs as nb na)
+  "Plan revert action for unpaired STOP without a non-empty counterpart range."
+  (let* ((align (omnidiff-dual--session-alignment session))
+         (sside (omnidiff-change-stop-side stop))
+         (rng (omnidiff-change-stop-range stop))
+         (cps (omnidiff-change-stop-counterpart-side stop))
+         (aft (eq sside 'after))
+         (sb (if aft ab bb))
+         (ss (if aft as bs))
+         (sn (if aft na nb))
+         (dn (if aft nb na))
+         (r0 (omnidiff-json-range-start-row rng))
+         (r1 (or (omnidiff-engine-range-last-row rng sn) r0))
+         (dir (when (and (= r0 r1) (or aft (eq cps 'after)))
+                (omnidiff-engine-alignment-direct-anchor align sside r0))))
+    (if (and (integerp dir) (< dir dn))
+        (if aft
+            (list :kind 'replace :a0 r0 :a1 r0 :b0 dir :b1 dir)
+          (list :kind 'replace :a0 dir :a1 dir :b0 r0 :b1 r0))
+      (pcase-let* ((`(,pr . ,nx)
+                    (omnidiff-engine-alignment-surrounding-anchors align sside r0 r1))
+                   (b0 (if pr (1+ (car pr)) 0))
+                   (b1 (if nx (1- (car nx)) (1- nb)))
+                   (a0 (if pr (1+ (cdr pr)) 0))
+                   (a1 (if nx (1- (cdr nx)) (1- na)))
+                   (s0 (if aft a0 b0)) (s1 (if aft a1 b1))
+                   (d0 (if aft b0 a0)) (d1 (if aft b1 a1))
+                   (pp (or (> (omnidiff-json-range-start-col rng) 0)
+                           (and (= (omnidiff-json-range-end-row rng) r1)
+                                (let ((b (omnidiff-dual--line-bounds sb ss sn r1 r1)))
+                                  (< (omnidiff-json-range-end-col rng)
+                                     (with-current-buffer sb
+                                       (save-restriction
+                                         (widen)
+                                         (string-bytes
+                                          (buffer-substring-no-properties (car b) (cdr b)))))))))))
+        (cond
+         ((and pp (<= d0 d1))
+          (let* ((full (and (= s0 r0) (= s1 r1)))
+                 (dm (unless full
+                       (omnidiff-dual--clamp
+                        (omnidiff-engine-map-row align sside r0) d0 d1)))
+                 (o0 (if full d0 dm))
+                 (o1 (if full d1 dm)))
+            (if aft
+                (list :kind 'replace :a0 r0 :a1 r1 :b0 o0 :b1 o1)
+              (list :kind 'replace :a0 o0 :a1 o1 :b0 r0 :b1 r1))))
+         ((and pp aft)
+          (omnidiff-dual--plan-partial-after-revert session stop rng r0 r1))
+         (pp
+          (user-error "%s"
+                      (concat "Cannot revert partial change on an unaligned/moved line "
+                              "automatically (use e to edit)")))
+         (aft (list :kind 'delete :a0 r0 :a1 r1))
+         (t
+          (let ((ir (cond ((<= na 0) 0)
+                          ((> a0 a1) (if nx (cdr nx) na))
+                          (t (omnidiff-dual--clamp
+                              (+ a0 (round (* (float (max 0 (- r0 b0))) (1+ (- a1 a0)))
+                                           (max 1 (1+ (- b1 b0)))))
+                              a0 (if nx (cdr nx) na))))))
+            (list :kind 'insert :insert-row ir :b0 r0 :b1 r1))))))))
+
+(defun omnidiff-dual--plan-partial-after-revert (session stop rng r0 r1)
+  "Plan partial single-line AFTER insert deletion, or refuse non-insert edits."
+  (let (subs non-ins)
+    (when (= r0 r1)
+      (let ((sc (omnidiff-json-range-start-col rng))
+            (ec (omnidiff-json-range-end-col rng)))
+        (dolist (h (when-let* ((aj (omnidiff-dual--side-json session 'after)))
+                     (omnidiff-json-side-hunks aj)))
+          (let ((op (omnidiff-json-hunk-operation h))
+                (hr (omnidiff-json-hunk-range h)))
+            (when (and (not (eq op 'move))
+                       (= (omnidiff-json-range-start-row hr) r0)
+                       (= (omnidiff-json-range-end-row hr) r0)
+                       (>= (omnidiff-json-range-start-col hr) sc)
+                       (<= (omnidiff-json-range-end-col hr) ec))
+              (if (eq op 'insert) (push hr subs) (setq non-ins t)))))))
+    (if (and (= r0 r1) (eq (omnidiff-change-stop-operation stop) 'insert) (not non-ins))
+        (list :kind 'delete-ranges :ranges (or (nreverse subs) (list rng)))
+      (user-error "Cannot revert partial change on an unaligned/moved line automatically (use e to edit)"))))
+
+(defun omnidiff-dual--plan-revert (session stop bb ab bs as nb na)
+  "Compute a pure revert plan plist for STOP against BEFORE/AFTER buffers."
+  (let ((sside (omnidiff-change-stop-side stop))
+        (rng (omnidiff-change-stop-range stop))
+        (cpr (omnidiff-change-stop-counterpart-range stop)))
+    (if (and cpr (omnidiff-engine-range-last-row cpr))
+        (let* ((ar (if (eq sside 'after) rng cpr))
+               (br (if (eq sside 'before) rng cpr))
+               (a0 (omnidiff-json-range-start-row ar))
+               (b0 (omnidiff-json-range-start-row br)))
+          (list :kind 'replace
+                :a0 a0 :a1 (or (omnidiff-engine-range-last-row ar na) a0)
+                :b0 b0 :b1 (or (omnidiff-engine-range-last-row br nb) b0)))
+      (omnidiff-dual--plan-unpaired-revert session stop bb ab bs as nb na))))
+
+(defun omnidiff-dual--apply-revert-plan (plan bb ab bs as atk nb na)
+  "Execute revert PLAN on editable AFTER buffer AB using BEFORE text from BB."
+  (let ((b-nl (with-current-buffer bb
+                (save-restriction
+                  (widen)
+                  (and (> (point-max) (point-min)) (eq (char-before (point-max)) ?\n)))))
+        (a-bstr (omnidiff-dual--buf-bom-stripped-p ab))
+        edit-pos)
+    (cl-flet ((btxt (b0 b1)
+                (let* ((b (omnidiff-dual--line-bounds bb bs nb b0 b1))
+                       (raw (with-current-buffer bb
+                              (save-restriction
+                                (widen)
+                                (buffer-substring-no-properties (car b) (cdr b))))))
+                  (if (and (= b0 0) a-bstr) (omnidiff-dual--strip-bom raw) raw))))
+      (with-current-buffer ab
+        (save-restriction
+          (widen)
+          (undo-boundary)
+          (let ((inhibit-read-only t))
+            (pcase (plist-get plan :kind)
+              ('replace
+               (let ((b (omnidiff-dual--line-bounds
+                         ab as na (plist-get plan :a0) (plist-get plan :a1))))
+                 (omnidiff-dual--expand-fold-at (car b))
+                 (goto-char (car b))
+                 (delete-region (car b) (cdr b))
+                 (insert (btxt (plist-get plan :b0) (plist-get plan :b1)))
+                 (setq edit-pos (car b))))
+              ('delete
+               (let* ((a0 (plist-get plan :a0))
+                      (a1 (plist-get plan :a1))
+                      (beg (aref as a0))
+                      (dbeg beg)
+                      (dend (cond ((< (1+ a1) na) (aref as (1+ a1)))
+                                  ((= a0 0) (point-max))
+                                  (t (unless (and (> nb 0) b-nl)
+                                       (setq dbeg (max (point-min) (1- beg))))
+                                     (point-max)))))
+                 (omnidiff-dual--expand-fold-at dbeg)
+                 (delete-region dbeg dend)
+                 (setq edit-pos (min dbeg (point-max)))))
+              ('delete-ranges
+               (dolist (reg (sort
+                             (cl-loop for r in (plist-get plan :ranges)
+                                      for b = (omnidiff-dual--row-byte-col-to-point
+                                               ab as (omnidiff-json-range-start-row r)
+                                               (omnidiff-json-range-start-col r) atk)
+                                      for e = (omnidiff-dual--row-byte-col-to-point
+                                               ab as (omnidiff-json-range-end-row r)
+                                               (omnidiff-json-range-end-col r) atk)
+                                      when (< b e) collect (cons b e))
+                             (lambda (x y) (> (car x) (car y)))))
+                 (omnidiff-dual--expand-fold-at (car reg))
+                 (delete-region (car reg) (cdr reg))
+                 (setq edit-pos (car reg))))
+              ('insert
+               (let* ((b0 (plist-get plan :b0))
+                      (b1 (plist-get plan :b1))
+                      (irow (plist-get plan :insert-row))
+                      (txt (btxt b0 b1))
+                      (bnl (or (< (1+ b1) nb) b-nl)))
+                 (cond
+                  ((<= na 0)
+                   (goto-char (point-min))
+                   (setq edit-pos (point))
+                   (insert txt)
+                   (when bnl (insert "\n")))
+                  ((< irow na)
+                   (let ((pos (aref as irow)))
+                     (omnidiff-dual--expand-fold-at pos)
+                     (goto-char pos)
+                     (setq edit-pos pos)
+                     (insert txt "\n")))
+                  (t
+                   (goto-char (point-max))
+                   (unless (and (> (point-max) (point-min))
+                                (eq (char-before (point-max)) ?\n))
+                     (insert "\n"))
+                   (setq edit-pos (point))
+                   (insert txt)
+                   (when bnl (insert "\n"))))))))
+          (undo-boundary)
+          (when edit-pos
+            (goto-char (omnidiff-dual--clamp edit-pos (point-min) (point-max)))))))))
+
 (defun omnidiff-dual-revert-change ()
   "Revert the semantic change stop at point into the editable AFTER buffer."
   (interactive)
-  (let ((s (od--req)))
-    (od--ws s ((bp before-pane) (ap after-pane) alignment editable-after-p active-proc active-side stops mutated-p last-jump editing-p)
-      (let ((bb (od--p bp buf)) (ab (od--p ap buf)) (bs (od--p bp line-starts)) (as (od--p ap line-starts)) (btk (od--p bp lines-tick)) (atk (od--p ap lines-tick)))
-        (unless (and editable-after-p (buffer-live-p ab) (buffer-live-p bb)) (user-error "AFTER pane is not backed by an editable buffer"))
-        (when (and active-proc (process-live-p active-proc)) (user-error "Diff refresh is in progress; wait a moment before reverting"))
-        (unless (and (od--starts-ok-p bb bs btk) (od--starts-ok-p ab as atk)) (user-error "Diff is out of date; press g (or C-c C-r) to refresh before reverting"))
-        (let* ((side (or omnidiff-dual--side active-side)) (pane (omnidiff-dual--pane s side)) (buf (od--p pane buf))
-               (rc (omnidiff-dual--point-to-row-byte-col buf (od--p pane line-starts) (with-current-buffer buf (point)) (od--p pane lines-tick)))
-               (row (car rc)) (bcol (cdr rc)) (nb (omnidiff-dual--logical-line-count bb bs)) (na (omnidiff-dual--logical-line-count ab as))
-               (stop (or (omnidiff-dual--find-stop-at s side row bcol)
-                         (let (best (bd most-positive-fixnum))
-                           (dolist (st stops best)
-                             (let ((r (cond ((eq (od--st st side) side) (od--st st range)) ((eq (od--st st counterpart-side) side) (od--st st counterpart-range)))))
-                               (when-let* ((lr (omnidiff-engine-range-last-row r)) (sr (od--r r start-row)) (_ (and (<= sr row) (<= row lr))))
-                                 (let ((d (if (= sr row) (abs (- (od--r r start-col) bcol)) 0))) (when (< d bd) (setq best st bd d))))))))))
-          (unless stop (user-error "No change stop at point (use n/p to jump to a change)"))
-          (when (or (eq (od--st stop operation) 'move)
-                    (when-let* ((raw (omnidiff-engine-hunk-at (od--sjson s side) row bcol)))
-                      (eq (od--h raw operation) 'move)))
-            (user-error "Cannot revert a moved block automatically (press RET to inspect counterpart, or e to edit)"))
-          (cl-flet ((lbnds (b ls n r0 r1)
-                      (let* ((beg (aref ls r0)) (end (if (< (1+ r1) n) (1- (aref ls (1+ r1))) (od--ww b (let ((pm (point-max))) (if (and (> pm beg) (eq (char-before pm) ?\n)) (1- pm) pm))))))
-                        (cons beg (max beg end)))))
-            (let* ((sside (od--st stop side)) (rng (od--st stop range)) (cps (od--st stop counterpart-side)) (cpr (od--st stop counterpart-range))
-                   (plan
-                    (if (and cpr (od--ne-p cpr))
-                        (let* ((ar (if (eq sside 'after) rng cpr)) (br (if (eq sside 'before) rng cpr)) (a0 (od--r ar start-row)) (b0 (od--r br start-row)))
-                          (list :kind 'replace :a0 a0 :a1 (or (omnidiff-engine-range-last-row ar na) a0) :b0 b0 :b1 (or (omnidiff-engine-range-last-row br nb) b0)))
-                      (let* ((aft (eq sside 'after)) (sb (if aft ab bb)) (ss (if aft as bs)) (sn (if aft na nb)) (dn (if aft nb na))
-                             (r0 (od--r rng start-row)) (r1 (or (omnidiff-engine-range-last-row rng sn) r0))
-                             (dir (when (and (= r0 r1) (or aft (eq cps 'after))) (omnidiff-engine-alignment-direct-anchor alignment sside r0))))
-                        (if (and (integerp dir) (< dir dn))
-                            (if aft (list :kind 'replace :a0 r0 :a1 r0 :b0 dir :b1 dir) (list :kind 'replace :a0 dir :a1 dir :b0 r0 :b1 r0))
-                          (pcase-let* ((`(,pr . ,nx) (omnidiff-engine-alignment-surrounding-anchors alignment sside r0 r1))
-                                       (b0 (if pr (1+ (car pr)) 0)) (b1 (if nx (1- (car nx)) (1- nb))) (a0 (if pr (1+ (cdr pr)) 0)) (a1 (if nx (1- (cdr nx)) (1- na)))
-                                       (s0 (if aft a0 b0)) (s1 (if aft a1 b1)) (d0 (if aft b0 a0)) (d1 (if aft b1 a1))
-                                       (pp (or (> (od--r rng start-col) 0)
-                                               (and (= (od--r rng end-row) r1)
-                                                    (let ((b (lbnds sb ss sn r1 r1)))
-                                                      (< (od--r rng end-col) (od--ww sb (string-bytes (buffer-substring-no-properties (car b) (cdr b))))))))))
-                            (cond
-                             ((and pp (<= d0 d1))
-                              (let* ((full (and (= s0 r0) (= s1 r1))) (dm (unless full (od--clamp (omnidiff-engine-map-row alignment sside r0) d0 d1))) (o0 (if full d0 dm)) (o1 (if full d1 dm)))
-                                (if aft (list :kind 'replace :a0 r0 :a1 r1 :b0 o0 :b1 o1) (list :kind 'replace :a0 o0 :a1 o1 :b0 r0 :b1 r1))))
-                             ((and pp aft)
-                              (let (subs non-ins)
-                                (when (= r0 r1)
-                                  (let ((sc (od--r rng start-col)) (ec (od--r rng end-col)))
-                                    (dolist (h (when-let* ((aj (od--sjson s 'after))) (od--js aj hunks)))
-                                      (let ((op (od--h h operation)) (hr (od--h h range)))
-                                        (when (and (not (eq op 'move)) (= (od--r hr start-row) r0) (= (od--r hr end-row) r0) (>= (od--r hr start-col) sc) (<= (od--r hr end-col) ec))
-                                          (if (eq op 'insert) (push hr subs) (setq non-ins t)))))))
-                                (if (and (= r0 r1) (eq (od--st stop operation) 'insert) (not non-ins)) (list :kind 'delete-ranges :ranges (or (nreverse subs) (list rng)))
-                                  (user-error "Cannot revert partial change on an unaligned/moved line automatically (use e to edit)"))))
-                             (pp (user-error "Cannot revert partial change on an unaligned/moved line automatically (use e to edit)"))
-                             (aft (list :kind 'delete :a0 r0 :a1 r1))
-                             (t (let ((ir (cond ((<= na 0) 0) ((> a0 a1) (if nx (cdr nx) na))
-                                                (t (od--clamp (+ a0 (round (* (float (max 0 (- r0 b0))) (1+ (- a1 a0))) (max 1 (1+ (- b1 b0))))) a0 (if nx (cdr nx) na))))))
-                                  (list :kind 'insert :insert-row ir :b0 r0 :b1 r1)))))))))
-                   (b-nl (od--ww bb (and (> (point-max) (point-min)) (eq (char-before (point-max)) ?\n)))) (a-bstr (od--buf-bom-stripped-p ab)) edit-pos)
-              (cl-flet ((btxt (b0 b1) (let* ((b (lbnds bb bs nb b0 b1)) (raw (od--ww bb (buffer-substring-no-properties (car b) (cdr b))))) (if (and (= b0 0) a-bstr) (od--strip-bom raw) raw))))
-                (od--ww ab
-                  (undo-boundary)
-                  (let ((inhibit-read-only t))
-                    (od--pl plan (kind a0 a1 b0 b1 ranges insert-row)
-                      (pcase kind
-                        ('replace (let ((b (lbnds ab as na a0 a1))) (od--expand (car b)) (goto-char (car b)) (delete-region (car b) (cdr b)) (insert (btxt b0 b1)) (setq edit-pos (car b))))
-                        ('delete (let* ((beg (aref as a0)) (dbeg beg)
-                                        (dend (cond ((< (1+ a1) na) (aref as (1+ a1))) ((= a0 0) (point-max))
-                                                    (t (unless (and (> nb 0) b-nl) (setq dbeg (max (point-min) (1- beg)))) (point-max)))))
-                                   (od--expand dbeg) (delete-region dbeg dend) (setq edit-pos (min dbeg (point-max)))))
-                        ('delete-ranges (dolist (reg (sort (cl-loop for r in ranges for b = (omnidiff-dual--row-byte-col-to-point ab as (od--r r start-row) (od--r r start-col) atk)
-                                                                    for e = (omnidiff-dual--row-byte-col-to-point ab as (od--r r end-row) (od--r r end-col) atk) when (< b e) collect (cons b e))
-                                                           (lambda (x y) (> (car x) (car y)))))
-                                          (od--expand (car reg)) (delete-region (car reg) (cdr reg)) (setq edit-pos (car reg))))
-                        ('insert (let ((txt (btxt b0 b1)) (bnl (or (< (1+ b1) nb) b-nl)))
-                                   (cond ((<= na 0) (goto-char (point-min)) (setq edit-pos (point)) (insert txt) (when bnl (insert "\n")))
-                                         ((< insert-row na) (let ((pos (aref as insert-row))) (od--expand pos) (goto-char pos) (setq edit-pos pos) (insert txt "\n")))
-                                         (t (goto-char (point-max)) (unless (and (> (point-max) (point-min)) (eq (char-before (point-max)) ?\n)) (insert "\n"))
-                                            (setq edit-pos (point)) (insert txt) (when bnl (insert "\n")))))))))
-                  (undo-boundary) (when edit-pos (goto-char (od--clamp edit-pos (point-min) (point-max))))))
-              (omnidiff-dual--cancel-timer s 'live) (setf mutated-p t last-jump nil) (omnidiff-dual--refresh-async s)
-              (message "Reverted change %d/%d (%s)%s" (od--st stop index) (length stops) (od--st stop operation) (if editing-p "" " — u to undo")) plan)))))))
-(defun omnidiff-dual-undo () "Undo the last edit or revert in the editable AFTER buffer and refresh." (interactive)
-  (let* ((s (od--req)) (ab (omnidiff-dual-session-after-buf s)))
-    (unless (and (od--s s editable-after-p) (buffer-live-p ab)) (user-error "AFTER pane is not backed by an editable buffer"))
+  (let* ((s (omnidiff-dual--require-session))
+         (bp (omnidiff-dual--session-before-pane s))
+         (ap (omnidiff-dual--session-after-pane s))
+         (bb (omnidiff-dual--pane-buf bp)) (ab (omnidiff-dual--pane-buf ap))
+         (bs (omnidiff-dual--pane-line-starts bp)) (as (omnidiff-dual--pane-line-starts ap))
+         (btk (omnidiff-dual--pane-lines-tick bp)) (atk (omnidiff-dual--pane-lines-tick ap)))
+    (unless (and (omnidiff-dual--session-editable-after-p s)
+                 (buffer-live-p ab) (buffer-live-p bb))
+      (user-error "AFTER pane is not backed by an editable buffer"))
+    (when-let* ((proc (omnidiff-dual--session-active-proc s)))
+      (when (process-live-p proc)
+        (user-error "Diff refresh is in progress; wait a moment before reverting")))
+    (unless (and (omnidiff-dual--starts-ok-p bb bs btk)
+                 (omnidiff-dual--starts-ok-p ab as atk))
+      (user-error "Diff is out of date; press g (or C-c C-r) to refresh before reverting"))
+    (let* ((side (or omnidiff-dual--side (omnidiff-dual--session-active-side s)))
+           (pane (omnidiff-dual--pane s side))
+           (buf (omnidiff-dual--pane-buf pane))
+           (rc (omnidiff-dual--point-to-row-byte-col
+                buf (omnidiff-dual--pane-line-starts pane)
+                (with-current-buffer buf (point))
+                (omnidiff-dual--pane-lines-tick pane)))
+           (row (car rc)) (bcol (cdr rc))
+           (nb (omnidiff-dual--logical-line-count bb bs))
+           (na (omnidiff-dual--logical-line-count ab as))
+           (stop (omnidiff-dual--find-revert-stop s side row bcol)))
+      (unless stop
+        (user-error "No change stop at point (use n/p to jump to a change)"))
+      (when (or (eq (omnidiff-change-stop-operation stop) 'move)
+                (when-let* ((raw (omnidiff-engine-hunk-at
+                                  (omnidiff-dual--side-json s side) row bcol)))
+                  (eq (omnidiff-json-hunk-operation raw) 'move)))
+        (user-error "%s"
+                    (concat "Cannot revert a moved block automatically "
+                            "(press RET to inspect counterpart, or e to edit)")))
+      (let ((plan (omnidiff-dual--plan-revert s stop bb ab bs as nb na)))
+        (omnidiff-dual--apply-revert-plan plan bb ab bs as atk nb na)
+        (omnidiff-dual--cancel-timer s 'live)
+        (setf (omnidiff-dual--session-mutated-p s) t
+              (omnidiff-dual--session-last-jump s) nil)
+        (omnidiff-dual--refresh-async s)
+        (message "Reverted change %d/%d (%s)%s"
+                 (omnidiff-change-stop-index stop)
+                 (length (omnidiff-dual--session-stops s))
+                 (omnidiff-change-stop-operation stop)
+                 (if (omnidiff-dual--session-editing-p s) "" " — u to undo"))
+        plan))))
+
+(defun omnidiff-dual-undo ()
+  "Undo the last edit or revert in the editable AFTER buffer and refresh."
+  (interactive)
+  (let* ((s (omnidiff-dual--require-session))
+         (ab (omnidiff-dual-session-after-buf s)))
+    (unless (and (omnidiff-dual--session-editable-after-p s) (buffer-live-p ab))
+      (user-error "AFTER pane is not backed by an editable buffer"))
     (with-current-buffer ab
-      (when (eq buffer-undo-list t) (user-error "Undo is disabled in AFTER buffer"))
-      (od--expand (point)) (let ((inhibit-read-only t) (last-command (if (eq last-command 'omnidiff-dual-undo) 'undo last-command))) (undo-only 1)))
-    (omnidiff-dual--cancel-timer s 'live) (od--ss s mutated-p t last-jump nil) (omnidiff-dual--refresh-async s) (message "Undid last change in AFTER buffer") t))
+      (when (eq buffer-undo-list t)
+        (user-error "Undo is disabled in AFTER buffer"))
+      (omnidiff-dual--expand-fold-at (point))
+      (let ((inhibit-read-only t)
+            (last-command (if (eq last-command 'omnidiff-dual-undo) 'undo last-command)))
+        (undo-only 1)))
+    (omnidiff-dual--cancel-timer s 'live)
+    (setf (omnidiff-dual--session-mutated-p s) t
+          (omnidiff-dual--session-last-jump s) nil)
+    (omnidiff-dual--refresh-async s)
+    (message "Undid last change in AFTER buffer")
+    t))
 
-;;; Transient menu, help & minor modes
-(od--def-menu
- (("Navigate" ("n" "Next change" next-change) ("p" "Previous change" prev-change) ("RET" "Jump counterpart / expand fold" jump-counterpart)
-   ("." "Next token" next-token) ("," "Previous token" prev-token) ("i" "Inspect token pair" inspect)
-   ("o" "Switch / flip pane" switch-pane) ("]" "Next file" next-file) ("[" "Previous file" prev-file))
-  ("View & Display"
-   ("z" :tog "Fold unchanged" fold-unchanged toggle-fold) ("S" :tog "Syntax highlight" show-syntax toggle-syntax)
-   ("H" :tog "Cross-highlight" show-cross-highlight toggle-counterpart-highlight) ("M" :tog "Minimap" show-minimap toggle-minimap)
-   ("L" :tog "Link map" show-link-map toggle-link-map)
-   ("V" :fn "Link moves" (if omnidiff-dual-link-map-show-moves "on" "off") toggle-link-map-moves))
-  ("Diff & Actions"
-   ("m" :fn "Preset" (let ((s (omnidiff-dual-active-session))) (if s (od--s s preset) "default")) cycle-preset)
-   ("W" :tog "--whole-updates" whole-updates toggle-whole-updates) ("I" :tog "--paint-reindent-moves" paint-reindent-moves toggle-paint-reindent-moves)
-   ("e" :tog "Live edit AFTER" editing-p toggle-edit) ("r" "Revert change stop" revert-change) ("u" "Undo in AFTER" undo)
-   ("s" :cb "Stage file" stage-file) ("U" :cb "Unstage file" unstage-file) ("C-c h" :cb "Review Magit hunk" review-hunk)
-   ("R" :fn "Reviewed" (if (when-let* ((s (omnidiff-dual-active-session)) (fn (plist-get (od--s s nav-callbacks) :reviewed-p))) (and (functionp fn) (funcall fn))) "on" "off") toggle-reviewed)
-   ("O" "Return to Overview" open-overview) ("g" "Refresh diff" refresh) ("q" "Quit Dual session" quit))))
-(defun omnidiff-dual-help () "Open the interactive transient menu for OmniDiff Dual viewer." (interactive)
-  (if (not noninteractive) (call-interactively #'omnidiff-dual-menu)
+(defun omnidiff-dual--menu-toggle-desc (label getter)
+  "Format transient toggle description LABEL with current on/off via GETTER."
+  (let ((s (omnidiff-dual-active-session)))
+    (format "%s [%s]" label (if (and s (funcall getter s)) "on" "off"))))
+
+(transient-define-prefix omnidiff-dual-menu ()
+  "Interactive command menu for OmniDiff Dual."
+  [:description
+   (lambda ()
+     (if-let* ((s (omnidiff-dual-active-session)))
+         (format "OmniDiff Dual — %s (%s%s)"
+                 (or (omnidiff-dual--session-display-path s) "diff")
+                 (omnidiff-dual--effective-layout s)
+                 (if (omnidiff-dual--session-editing-p s) " · EDIT" ""))
+       "OmniDiff Dual"))
+   ["Navigate"
+    ("n" "Next change" omnidiff-dual-next-change)
+    ("p" "Previous change" omnidiff-dual-prev-change)
+    ("RET" "Jump counterpart / expand fold" omnidiff-dual-jump-counterpart)
+    ("." "Next token" omnidiff-dual-next-token)
+    ("," "Previous token" omnidiff-dual-prev-token)
+    ("i" "Inspect token pair" omnidiff-dual-inspect)
+    ("o" "Switch / flip pane" omnidiff-dual-switch-pane)
+    ("]" "Next file" omnidiff-dual-next-file)
+    ("[" "Previous file" omnidiff-dual-prev-file)]
+   ["View & Display"
+    ("z" (lambda () (omnidiff-dual--menu-toggle-desc
+                     "Fold unchanged" #'omnidiff-dual--session-fold-unchanged))
+     omnidiff-dual-toggle-fold)
+    ("S" (lambda () (omnidiff-dual--menu-toggle-desc
+                     "Syntax highlight" #'omnidiff-dual--session-show-syntax))
+     omnidiff-dual-toggle-syntax)
+    ("H" (lambda () (omnidiff-dual--menu-toggle-desc
+                     "Cross-highlight" #'omnidiff-dual--session-show-cross-highlight))
+     omnidiff-dual-toggle-counterpart-highlight)
+    ("M" (lambda () (omnidiff-dual--menu-toggle-desc
+                     "Minimap" #'omnidiff-dual--session-show-minimap))
+     omnidiff-dual-toggle-minimap)
+    ("L" (lambda () (omnidiff-dual--menu-toggle-desc
+                     "Link map" #'omnidiff-dual--session-show-link-map))
+     omnidiff-dual-toggle-link-map)
+    ("V" (lambda () (format "Link moves [%s]"
+                            (if omnidiff-dual-link-map-show-moves "on" "off")))
+     omnidiff-dual-toggle-link-map-moves)]
+   ["Diff & Actions"
+    ("m" (lambda () (format "Preset [%s]"
+                            (let ((s (omnidiff-dual-active-session)))
+                              (if s (omnidiff-dual--session-preset s) "default"))))
+     omnidiff-dual-cycle-preset)
+    ("W" (lambda () (omnidiff-dual--menu-toggle-desc
+                     "--whole-updates" #'omnidiff-dual--session-whole-updates))
+     omnidiff-dual-toggle-whole-updates)
+    ("I" (lambda () (omnidiff-dual--menu-toggle-desc
+                     "--paint-reindent-moves" #'omnidiff-dual--session-paint-reindent-moves))
+     omnidiff-dual-toggle-paint-reindent-moves)
+    ("e" (lambda () (omnidiff-dual--menu-toggle-desc
+                     "Live edit AFTER" #'omnidiff-dual--session-editing-p))
+     omnidiff-dual-toggle-edit)
+    ("r" "Revert change stop" omnidiff-dual-revert-change)
+    ("u" "Undo in AFTER" omnidiff-dual-undo)
+    ("s" "Stage file" omnidiff-dual-stage-file
+     :if (lambda () (omnidiff-dual--review-action-p
+                     (omnidiff-dual-active-session) :stage-file)))
+    ("U" "Unstage file" omnidiff-dual-unstage-file
+     :if (lambda () (omnidiff-dual--review-action-p
+                     (omnidiff-dual-active-session) :unstage-file)))
+    ("C-c h" "Review Magit hunk" omnidiff-dual-review-hunk
+     :if (lambda () (omnidiff-dual--review-action-p
+                     (omnidiff-dual-active-session) :review-hunk)))
+    ("R" (lambda ()
+           (format "Reviewed [%s]"
+                   (if (when-let* ((s (omnidiff-dual-active-session))
+                                   (fn (plist-get (omnidiff-dual--session-nav-callbacks s)
+                                                  :reviewed-p)))
+                         (and (functionp fn) (funcall fn)))
+                       "on" "off")))
+     omnidiff-dual-toggle-reviewed)
+    ("O" "Return to Overview" omnidiff-dual-open-overview)
+    ("g" "Refresh diff" omnidiff-dual-refresh)
+    ("q" "Quit Dual session" omnidiff-dual-quit)]])
+
+(defun omnidiff-dual-help ()
+  "Open the interactive transient menu for OmniDiff Dual viewer."
+  (interactive)
+  (if (not noninteractive)
+      (call-interactively #'omnidiff-dual-menu)
     (let ((s (omnidiff-dual-active-session)))
-      (message "%s" (if (and s (od--s s editing-p))
-                        "Edit: M-n/M-p change | C-c RET counterpart/fold | C-c r revert | C-c z fold | C-c C-c review | C-c C-r refresh | C-c C-q quit"
-                      (concat "n/p change | ./, token | i inspect | RET/TAB counterpart/fold | o pane | ]/[ file | O overview | R reviewed"
-                              (when (omnidiff-dual--review-action-p s :stage-file) " | s stage file")
-                              (when (omnidiff-dual--review-action-p s :unstage-file) " | U unstage file")
-                              (when (omnidiff-dual--review-action-p s :review-hunk) " | C-c h Magit hunk")
-                              " | r revert stop | u undo | z fold | m preset | W whole | I reindent | S syntax | H x-hl | M minimap | L link | V moves | e edit | g refresh | q quit"))))))
-(defvar omnidiff-dual-mode-map
-  (od--kmap ("n" . next-change) ("p" . prev-change) ("RET" . jump-counterpart) ([return] . jump-counterpart) ("TAB" . jump-counterpart) ([tab] . jump-counterpart)
-            ("." . next-token) ("," . prev-token) ("i" . inspect)
-            ("o" . switch-pane) ("]" . next-file) ("[" . prev-file) ("N" . next-file) ("P" . prev-file) ("O" . open-overview) ("z" . toggle-fold)
-            ("m" . cycle-preset) ("W" . toggle-whole-updates) ("I" . toggle-paint-reindent-moves) ("S" . toggle-syntax) ("H" . toggle-counterpart-highlight)
-            ("M" . toggle-minimap) ("L" . toggle-link-map) ("V" . toggle-link-map-moves) ("e" . toggle-edit) ("r" . revert-change) ("u" . undo)
-            ("s" . stage-file) ("U" . unstage-file) ("C-c h" . review-hunk) ("R" . toggle-reviewed) ("g" . refresh) ("?" . help) ("q" . quit))
-  "Keymap for `omnidiff-dual-mode' (read-only semantic review).")
-(defvar od--emulation-alist nil)
-(define-minor-mode omnidiff-dual-mode "Minor mode for read-only semantic diff review in real source buffers."
-  :lighter " OmniDiff" :keymap omnidiff-dual-mode-map :group 'omnidiff
-  (when omnidiff-dual-mode
-    (setq od--emulation-alist `((omnidiff-dual-mode . ,omnidiff-dual-mode-map))
-          emulation-mode-map-alists (cons 'od--emulation-alist (delq 'od--emulation-alist emulation-mode-map-alists)))))
-(defvar omnidiff-dual-edit-mode-map
-  (od--kmap ("M-n" . next-change) ("M-p" . prev-change) ("C-c RET" . jump-counterpart) ("C-c r" . revert-change)
-            ("C-c z" . toggle-fold) ("C-c ?" . help) ("C-c C-c" . toggle-edit) ("C-c C-r" . refresh) ("C-c C-q" . quit))
-  "Keymap for `omnidiff-dual-edit-mode' (live editing without key shadowing).")
-(define-minor-mode omnidiff-dual-edit-mode "Minor mode for live-editing the AFTER worktree buffer."
-  :lighter " OmniDiff[Edit]" :keymap omnidiff-dual-edit-mode-map :group 'omnidiff)
+      (message "%s"
+               (if (and s (omnidiff-dual--session-editing-p s))
+                   (concat "Edit: M-n/M-p change | C-c RET counterpart/fold | C-c r revert | "
+                           "C-c z fold | C-c C-c review | C-c C-r refresh | C-c C-q quit")
+                 (concat "n/p change | ./, token | i inspect | RET/TAB counterpart/fold | "
+                         "o pane | ]/[ file | O overview | R reviewed"
+                         (when (omnidiff-dual--review-action-p s :stage-file) " | s stage file")
+                         (when (omnidiff-dual--review-action-p s :unstage-file)
+                           " | U unstage file")
+                         (when (omnidiff-dual--review-action-p s :review-hunk)
+                           " | C-c h Magit hunk")
+                         " | r revert stop | u undo | z fold | m preset | W whole | I reindent | "
+                         "S syntax | H x-hl | M minimap | L link | V moves | e edit | "
+                         "g refresh | q quit"))))))
 
-;;; Session open stages & public entry point
-(defun omnidiff-dual--resolve-input-diff (session before-path after-path before-source after-source before-buffer after-buffer
-                                                  b-hint a-hint disp-name json-diff preset whole-updates paint-reindent-moves)
+(defvar omnidiff-dual-mode-map
+  (omnidiff-dual--make-keymap
+   '(("n" . omnidiff-dual-next-change)
+     ("p" . omnidiff-dual-prev-change)
+     ("RET" . omnidiff-dual-jump-counterpart)
+     ([return] . omnidiff-dual-jump-counterpart)
+     ("TAB" . omnidiff-dual-jump-counterpart)
+     ([tab] . omnidiff-dual-jump-counterpart)
+     ("." . omnidiff-dual-next-token)
+     ("," . omnidiff-dual-prev-token)
+     ("i" . omnidiff-dual-inspect)
+     ("o" . omnidiff-dual-switch-pane)
+     ("]" . omnidiff-dual-next-file)
+     ("[" . omnidiff-dual-prev-file)
+     ("N" . omnidiff-dual-next-file)
+     ("P" . omnidiff-dual-prev-file)
+     ("O" . omnidiff-dual-open-overview)
+     ("z" . omnidiff-dual-toggle-fold)
+     ("m" . omnidiff-dual-cycle-preset)
+     ("W" . omnidiff-dual-toggle-whole-updates)
+     ("I" . omnidiff-dual-toggle-paint-reindent-moves)
+     ("S" . omnidiff-dual-toggle-syntax)
+     ("H" . omnidiff-dual-toggle-counterpart-highlight)
+     ("M" . omnidiff-dual-toggle-minimap)
+     ("L" . omnidiff-dual-toggle-link-map)
+     ("V" . omnidiff-dual-toggle-link-map-moves)
+     ("e" . omnidiff-dual-toggle-edit)
+     ("r" . omnidiff-dual-revert-change)
+     ("u" . omnidiff-dual-undo)
+     ("s" . omnidiff-dual-stage-file)
+     ("U" . omnidiff-dual-unstage-file)
+     ("C-c h" . omnidiff-dual-review-hunk)
+     ("R" . omnidiff-dual-toggle-reviewed)
+     ("g" . omnidiff-dual-refresh)
+     ("?" . omnidiff-dual-help)
+     ("q" . omnidiff-dual-quit)))
+  "Keymap for `omnidiff-dual-mode' (read-only semantic review).")
+
+(define-minor-mode omnidiff-dual-mode
+  "Minor mode for read-only semantic diff review in real source buffers."
+  :lighter " OmniDiff"
+  :keymap omnidiff-dual-mode-map
+  :group 'omnidiff
+  (when omnidiff-dual-mode
+    (setq omnidiff-dual--emulation-alist
+          `((omnidiff-dual-mode . ,omnidiff-dual-mode-map))
+          emulation-mode-map-alists
+          (cons 'omnidiff-dual--emulation-alist
+                (delq 'omnidiff-dual--emulation-alist emulation-mode-map-alists)))))
+
+(defvar omnidiff-dual-edit-mode-map
+  (omnidiff-dual--make-keymap
+   '(("M-n" . omnidiff-dual-next-change)
+     ("M-p" . omnidiff-dual-prev-change)
+     ("C-c RET" . omnidiff-dual-jump-counterpart)
+     ("C-c r" . omnidiff-dual-revert-change)
+     ("C-c z" . omnidiff-dual-toggle-fold)
+     ("C-c ?" . omnidiff-dual-help)
+     ("C-c C-c" . omnidiff-dual-toggle-edit)
+     ("C-c C-r" . omnidiff-dual-refresh)
+     ("C-c C-q" . omnidiff-dual-quit)))
+  "Keymap for `omnidiff-dual-edit-mode' (live editing without key shadowing).")
+
+(define-minor-mode omnidiff-dual-edit-mode
+  "Minor mode for live-editing the AFTER worktree buffer."
+  :lighter " OmniDiff[Edit]"
+  :keymap omnidiff-dual-edit-mode-map
+  :group 'omnidiff)
+
+(defun omnidiff-dual--side-input-bom-p (src buf path sj)
+  "Detect whether precomputed JSON side SJ saw a leading BOM."
+  (cond
+   ((stringp src) (omnidiff-dual--string-has-bom-p src))
+   ((and (buffer-live-p buf) (omnidiff-dual--buf-bom-stripped-p buf))
+    (when sj
+      (let ((jp (omnidiff-json-side-path sj)))
+        (or (omnidiff-dual--file-has-bom-p jp)
+            (and (stringp jp) (not (string-empty-p jp))
+                 (not (file-name-absolute-p jp))
+                 (stringp path)
+                 (equal (file-name-nondirectory jp) (file-name-nondirectory path))
+                 (omnidiff-dual--file-has-bom-p path))))))
+   (t (omnidiff-dual--file-has-bom-p path))))
+
+(defun omnidiff-dual--buffer-needs-temp-p (buf path)
+  "Return non-nil when BUF must be written to a temp file before diffing."
+  (and (buffer-live-p buf)
+       (or (null path) (not (file-exists-p path))
+           (buffer-modified-p buf)
+           (not (verify-visited-file-modtime buf)))))
+
+(defun omnidiff-dual--resolve-input-diff
+    (session before-path after-path before-source after-source before-buffer after-buffer
+             b-hint a-hint disp-name json-diff preset whole-updates paint-reindent-moves)
   "Return `(JSON-DIFF B-DIFF-BOM A-DIFF-BOM)' for `omnidiff-dual-open'."
   (if json-diff
-      (cl-flet ((sbom (src buf path sj)
-                  (cond ((stringp src) (od--str-bom-p src))
-                        ((and (buffer-live-p buf) (od--buf-bom-stripped-p buf))
-                         (when sj (let ((jp (od--js sj path)))
-                                    (or (od--file-bom-p jp) (and (stringp jp) (not (string-empty-p jp)) (not (file-name-absolute-p jp))
-                                                                 (stringp path) (equal (file-name-nondirectory jp) (file-name-nondirectory path)) (od--file-bom-p path))))))
-                        (t (od--file-bom-p path)))))
-        (list json-diff (sbom before-source before-buffer before-path (od--jd json-diff before)) (sbom after-source after-buffer after-path (od--jd json-diff after))))
+      (list json-diff
+            (omnidiff-dual--side-input-bom-p
+             before-source before-buffer before-path (omnidiff-json-diff-before json-diff))
+            (omnidiff-dual--side-input-bom-p
+             after-source after-buffer after-path (omnidiff-json-diff-after json-diff)))
     (let (temps)
       (unwind-protect
-          (cl-labels ((ntmp (buf path) (and (buffer-live-p buf) (or (null path) (not (file-exists-p path)) (buffer-modified-p buf)
-                                                                   (not (verify-visited-file-modtime buf)))))
-                      (wstr (s hint)
-                        (let ((f (with-temp-buffer (insert (or s "")) (omnidiff-engine-write-temp-for-buffer (current-buffer) (omnidiff-dual--ensure-tmpdir session) hint))))
-                          (push f temps) f))
-                      (rside (buf path src hint btmp ostr)
-                        (let ((pok (and (stringp path) (or (string= path "/dev/null") (file-exists-p path)))))
-                          (cond (btmp (let ((f (omnidiff-engine-write-temp-for-buffer buf (omnidiff-dual--ensure-tmpdir session) (or hint disp-name))))
-                                        (push f temps) (cons f (omnidiff-dual--buffer-starts-with-bom-p buf))))
-                                ((and pok (not (string= path "/dev/null")) ostr (od--file-bom-p path))
-                                 (cons (wstr (od--strip-bom (or (and (stringp src) src) (omnidiff-engine-read-file-decoded path))) (or hint disp-name)) nil))
-                                (pok (cons path (od--file-bom-p path)))
-                                ((stringp src) (let ((s (if (and ostr (od--str-bom-p src)) (od--strip-bom src) src))) (cons (wstr s (or hint disp-name)) (od--str-bom-p s))))
-                                (t (cons "/dev/null" nil))))))
-            (let* ((bt (ntmp before-buffer before-path)) (at (ntmp after-buffer after-path))
-                   (bs (and bt (od--buf-bom-stripped-p before-buffer))) (as (and at (od--buf-bom-stripped-p after-buffer)))
-                   (br (rside before-buffer before-path before-source b-hint bt as)) (ar (rside after-buffer after-path after-source a-hint at bs)))
-              (list (omnidiff-engine-run-pair (car br) (car ar) preset nil whole-updates paint-reindent-moves) (cdr br) (cdr ar))))
-        (od--del-temps temps)))))
+          (cl-labels
+              ((write-str (s hint)
+                 (let ((f (with-temp-buffer
+                            (insert (or s ""))
+                            (omnidiff-engine-write-temp-for-buffer
+                             (current-buffer) (omnidiff-dual--ensure-tmpdir session) hint))))
+                   (push f temps)
+                   f))
+               (resolve-side (buf path src hint btmp other-stripped)
+                 (let ((pok (and (stringp path)
+                                 (or (string= path "/dev/null") (file-exists-p path)))))
+                   (cond
+                    (btmp
+                     (let ((f (omnidiff-engine-write-temp-for-buffer
+                               buf (omnidiff-dual--ensure-tmpdir session)
+                               (or hint disp-name))))
+                       (push f temps)
+                       (cons f (omnidiff-dual--buffer-starts-with-bom-p buf))))
+                    ((and pok (not (string= path "/dev/null")) other-stripped
+                          (omnidiff-dual--file-has-bom-p path))
+                     (cons (write-str
+                            (omnidiff-dual--strip-bom
+                             (or (and (stringp src) src)
+                                 (omnidiff-engine-read-file-decoded path)))
+                            (or hint disp-name))
+                           nil))
+                    (pok (cons path (omnidiff-dual--file-has-bom-p path)))
+                    ((stringp src)
+                     (let ((s (if (and other-stripped (omnidiff-dual--string-has-bom-p src))
+                                  (omnidiff-dual--strip-bom src)
+                                src)))
+                       (cons (write-str s (or hint disp-name))
+                             (omnidiff-dual--string-has-bom-p s))))
+                    (t (cons "/dev/null" nil))))))
+            (let* ((bt (omnidiff-dual--buffer-needs-temp-p before-buffer before-path))
+                   (at (omnidiff-dual--buffer-needs-temp-p after-buffer after-path))
+                   (bs (and bt (omnidiff-dual--buf-bom-stripped-p before-buffer)))
+                   (as (and at (omnidiff-dual--buf-bom-stripped-p after-buffer)))
+                   (br (resolve-side before-buffer before-path before-source b-hint bt as))
+                   (ar (resolve-side after-buffer after-path after-source a-hint at bs)))
+              (list (omnidiff-engine-run-pair
+                     (car br) (car ar) preset nil whole-updates paint-reindent-moves)
+                    (cdr br) (cdr ar))))
+        (omnidiff-dual--delete-temp-files temps)))))
+
+(defun omnidiff-dual--resolve-display-name
+    (display-path before-path after-path before-buffer after-buffer)
+  "Pick concise display name for Dual headers and ephemeral buffer names."
+  (cond
+   ((and (stringp display-path) (not (string-empty-p display-path))) display-path)
+   ((and (stringp after-path) (not (string-empty-p after-path))
+         (not (string= after-path "/dev/null")))
+    (file-name-nondirectory after-path))
+   ((and (stringp before-path) (not (string-empty-p before-path))
+         (not (string= before-path "/dev/null")))
+    (file-name-nondirectory before-path))
+   ((buffer-live-p after-buffer) (buffer-name after-buffer))
+   ((buffer-live-p before-buffer) (buffer-name before-buffer))
+   (t "diff")))
+
+(defun omnidiff-dual--check-stale-after-cache (after-path after-source json-diff)
+  "Check visiting AFTER-PATH buffer for drift against cached AFTER-SOURCE.
+Return `(AFTER-BUFFER AFTER-SOURCE JSON-DIFF)'."
+  (let* ((visiting (find-buffer-visiting after-path))
+         (dirty (and visiting (buffer-modified-p visiting))))
+    (if (not (or dirty (and json-diff (stringp after-source))))
+        (list nil after-source json-diff)
+      (let ((abuf (if dirty
+                      visiting
+                    (let ((python-indent-guess-indent-offset nil))
+                      (find-file-noselect after-path)))))
+        (if (and (not dirty)
+                 (verify-visited-file-modtime abuf)
+                 (let ((src (omnidiff-dual--strip-bom after-source)))
+                   (with-current-buffer abuf
+                     (save-restriction
+                       (widen)
+                       (let* ((pmin (point-min)) (pmax (point-max))
+                              (bs (if (and (> pmax pmin) (eql (char-after pmin) #xfeff))
+                                      (1+ pmin) pmin)))
+                         (and (= (- pmax bs) (length src))
+                              (= (- (position-bytes pmax) (position-bytes bs))
+                                 (string-bytes src))
+                              (equal src (buffer-substring-no-properties bs pmax))))))))
+            (list abuf after-source json-diff)
+          (list abuf nil nil))))))
+
+(defun omnidiff-dual--acquire-side-buffer
+    (side disp given-buf src path enc hint show-syntax editable editable-supplied-p)
+  "Acquire `(BUF OWNS-P HAS-BOM CAN-EDIT-P)' for SIDE."
+  (cond
+   ((buffer-live-p given-buf)
+    (list given-buf nil (omnidiff-dual--buf-bom-stripped-p given-buf)
+          (when (eq side 'after) (if editable-supplied-p (and editable t) t))))
+   ((and (eq side 'after) editable
+         (omnidiff-dual--real-file-p path) (file-writable-p path))
+    (let ((b (let ((python-indent-guess-indent-offset nil))
+               (find-file-noselect path))))
+      (list b nil (omnidiff-dual--buf-bom-stripped-p b) t)))
+   (t
+    (let ((txt (cond ((stringp src) src)
+                     ((stringp path) (omnidiff-engine-read-file-decoded path enc))
+                     (t ""))))
+      (list (omnidiff-dual--make-ephemeral-buffer side disp txt hint show-syntax)
+            t (omnidiff-dual--string-has-bom-p txt) nil)))))
+
+(defun omnidiff-dual--install-pane (s side reusing old-pane same-buf buf owns path lbl hbom)
+  "Install or update SIDE pane of session S with BUF, hooks, and modes."
+  (if same-buf
+      (progn
+        (setf (omnidiff-dual--pane-path old-pane) path
+              (omnidiff-dual--pane-label old-pane) lbl
+              (omnidiff-dual--pane-has-bom old-pane) (and hbom t)
+              (omnidiff-dual--pane-header-cache old-pane) nil)
+        (omnidiff-dual--clear-overlays buf)
+        (with-current-buffer buf
+          (when (eq side 'after)
+            (remove-hook 'after-change-functions #'omnidiff-dual--on-after-change t)
+            (if (omnidiff-dual--session-editable-after-p s)
+                (add-hook 'after-save-hook #'omnidiff-dual--on-after-save nil t)
+              (remove-hook 'after-save-hook #'omnidiff-dual--on-after-save t)))
+          (setq buffer-read-only t)
+          (omnidiff-dual-edit-mode -1)
+          (omnidiff-dual-mode 1)))
+    (let ((p (make-omnidiff-dual--pane
+              :buf buf
+              :win (when reusing (omnidiff-dual--pane-win old-pane))
+              :owns-buf-p (and owns t)
+              :path path :label lbl :has-bom (and hbom t))))
+      (if (eq side 'before)
+          (setf (omnidiff-dual--session-before-pane s) p)
+        (setf (omnidiff-dual--session-after-pane s) p))
+      (with-current-buffer buf
+        (when (and (omnidiff-dual--session-p omnidiff-dual--session)
+                   (not (eq omnidiff-dual--session s)))
+          (save-current-buffer (omnidiff-dual--teardown omnidiff-dual--session nil nil)))
+        (let ((ro buffer-read-only)
+              (ln (bound-and-true-p display-line-numbers-mode))
+              (hll (local-variable-p 'header-line-format))
+              (hl header-line-format)
+              (fl (bound-and-true-p font-lock-mode))
+              (hlc (face-remap-add-relative 'header-line 'omnidiff-dual-header-meta))
+              (hlic (when (facep 'header-line-inactive)
+                      (face-remap-add-relative 'header-line-inactive
+                                               'omnidiff-dual-header-meta))))
+          (setq-local omnidiff-dual--session s
+                      omnidiff-dual--side side
+                      header-line-format '(:eval (omnidiff-dual--header-line)))
+          (unless ln (display-line-numbers-mode 1))
+          (setf (omnidiff-dual--pane-orig-state p)
+                (list :read-only ro :line-numbers ln
+                      :header-line-local-p hll :header-line hl
+                      :font-lock fl :hl-remap-cookie hlc
+                      :hl-inactive-remap-cookie hlic))
+          (unless (omnidiff-dual--session-show-syntax s)
+            (ignore-errors
+              (when (bound-and-true-p font-lock-mode) (font-lock-mode -1))
+              (font-lock-unfontify-buffer)))
+          (setq buffer-read-only t)
+          (omnidiff-dual-edit-mode -1)
+          (omnidiff-dual-mode 1)
+          (dolist (h omnidiff-dual--pane-hooks)
+            (add-hook (car h) (cdr h) nil t))
+          (when (and (eq side 'after) (omnidiff-dual--session-editable-after-p s))
+            (add-hook 'after-save-hook #'omnidiff-dual--on-after-save nil t)))))))
+
+(defun omnidiff-dual--setup-session-windows (s)
+  "Record restore state and arrange windows/tabs for a newly opened session S."
+  (let ((wr (omnidiff-dual--session-winrestore s))
+        (id (omnidiff-dual--session-id s)))
+    (setf (omnidiff-dual--winrestore-saved-winconf wr) (current-window-configuration))
+    (when (and (not (eq omnidiff-dual-window-setup 'new-tab))
+               (bound-and-true-p tab-bar-mode))
+      (when-let* ((cur (assq 'current-tab (tab-bar-tabs (selected-frame)))))
+        (setcdr cur (cons (cons 'omnidiff-dual-winconf-id id) (cdr cur)))
+        (setf (omnidiff-dual--winrestore-saved-winconf-tab wr) id)))
+    (cond
+     ((eq omnidiff-dual-window-setup 'new-tab)
+      (tab-bar-new-tab)
+      (let* ((fr (selected-frame))
+             (cur (assq 'current-tab (tab-bar-tabs fr))))
+        (when cur (setcdr cur (cons (cons 'omnidiff-dual-tab-id id) (cdr cur))))
+        (setf (omnidiff-dual--winrestore-created-tab-p wr) t
+              (omnidiff-dual--winrestore-created-tab-frame wr) fr
+              (omnidiff-dual--winrestore-created-tab-id wr) id))
+      (omnidiff-dual--apply-layout s))
+     ((functionp omnidiff-dual-window-setup)
+      (let* ((bp (omnidiff-dual--session-before-pane s))
+             (ap (omnidiff-dual--session-after-pane s))
+             (b1 (omnidiff-dual--pane-buf bp))
+             (a1 (omnidiff-dual--pane-buf ap))
+             (res (funcall omnidiff-dual-window-setup b1 a1 s)))
+        (if (and (consp res) (window-live-p (car res)) (window-live-p (cdr res)))
+            (setf (omnidiff-dual--pane-win bp) (car res)
+                  (omnidiff-dual--pane-win ap) (cdr res))
+          (setf (omnidiff-dual--pane-win bp) (get-buffer-window b1)
+                (omnidiff-dual--pane-win ap) (get-buffer-window a1)))
+        (when-let* ((w (omnidiff-dual--side-win s (omnidiff-dual--session-active-side s))))
+          (when (window-live-p w) (select-window w)))))
+     (t (omnidiff-dual--apply-layout s)))))
+
+(defun omnidiff-dual--kill-buffers (bufs)
+  "Kill every live buffer in BUFS."
+  (dolist (b bufs)
+    (when (buffer-live-p b) (kill-buffer b))))
+
+(defun omnidiff-dual--rollback-open (s reusing swapped dkills new-bb new-bo new-ab new-ao)
+  "Roll back partially initialized session S on error during `omnidiff-dual-open'."
+  (if (or (not reusing) swapped)
+      (let ((wr (omnidiff-dual--session-winrestore s)))
+        (when (or swapped
+                  (omnidiff-dual-session-before-buf s)
+                  (omnidiff-dual-session-after-buf s)
+                  (omnidiff-dual--winrestore-created-tab-p wr)
+                  (omnidiff-dual--winrestore-saved-winconf wr))
+          (omnidiff-dual--teardown s nil t))
+        (setq omnidiff-dual--sessions (delq s omnidiff-dual--sessions))
+        (omnidiff-dual--kill-buffers
+         (nconc dkills (list (when new-bo new-bb) (when new-ao new-ab))))
+        (let ((d (omnidiff-dual--session-tmpdir s)))
+          (setf (omnidiff-dual--session-tmpdir s) nil)
+          (when (and d (file-directory-p d)) (ignore-errors (delete-directory d t)))))
+    (omnidiff-dual--kill-buffers
+     (list (when (and new-bo (not (eq new-bb (omnidiff-dual-session-before-buf s)))) new-bb)
+           (when (and new-ao (not (eq new-ab (omnidiff-dual-session-after-buf s)))) new-ab)))))
+
+(defun omnidiff-dual--prepare-reuse (s)
+  "Cancel active async refresh work before swapping buffers on reused session S."
+  (cl-incf (omnidiff-dual--session-request-seq s))
+  (omnidiff-dual--cancel-timer s 'live)
+  (when-let* ((p (omnidiff-dual--session-active-proc s)))
+    (when (process-live-p p) (delete-process p))
+    (setf (omnidiff-dual--session-active-proc s) nil))
+  (omnidiff-dual--clear-focus-overlays s))
+
+(defun omnidiff-dual--attach-open-panes
+    (s reusing disp new-bb new-bo before-path before-label b-has-bom
+       new-ab new-ao after-path after-label a-has-bom)
+  "Swap panes onto session S, arrange windows, and return deferred kills list."
+  (let* ((ob (omnidiff-dual--session-before-pane s))
+         (oa (omnidiff-dual--session-after-pane s))
+         (obb (omnidiff-dual--pane-buf ob))
+         (oab (omnidiff-dual--pane-buf oa))
+         (sb (and reusing (eq new-bb obb)))
+         (sa (and reusing (eq new-ab oab)))
+         dkills)
+    (when reusing
+      (dolist (sp (list (list sb ob obb new-ab) (list sa oa oab new-bb)))
+        (unless (nth 0 sp)
+          (when (and (omnidiff-dual--pane-owns-buf-p (nth 1 sp))
+                     (buffer-live-p (nth 2 sp))
+                     (not (eq (nth 2 sp) (nth 3 sp))))
+            (push (nth 2 sp) dkills))
+          (omnidiff-dual--detach-pane (nth 1 sp) nil t))))
+    (omnidiff-dual--install-pane
+     s 'before reusing ob sb new-bb new-bo before-path
+     (or before-label (if (equal before-path "/dev/null") "/dev/null" disp))
+     b-has-bom)
+    (omnidiff-dual--install-pane
+     s 'after reusing oa sa new-ab new-ao after-path
+     (or after-label (if (equal after-path "/dev/null") "/dev/null" disp))
+     a-has-bom)
+    (if reusing
+        (omnidiff-dual--apply-layout s)
+      (omnidiff-dual--setup-session-windows s))
+    dkills))
+
+(defun omnidiff-dual--acquire-pair-buffers
+    (s disp rdiff before-buffer before-source before-path b-hint
+       after-buffer after-source after-path a-hint editable-after editable-after-supplied-p)
+  "Acquire distinct BEFORE and AFTER buffers and metadata for session S."
+  (let ((syn (omnidiff-dual--session-show-syntax s)))
+    (pcase-let* ((`(,bb ,bo ,bhb ,_)
+                  (omnidiff-dual--acquire-side-buffer
+                   'before disp before-buffer before-source before-path
+                   (and rdiff (omnidiff-json-side-encoding (omnidiff-json-diff-before rdiff)))
+                   b-hint syn nil nil))
+                 (`(,ab ,ao ,ahb ,can-ed)
+                  (omnidiff-dual--acquire-side-buffer
+                   'after disp after-buffer after-source after-path
+                   (and rdiff (omnidiff-json-side-encoding (omnidiff-json-diff-after rdiff)))
+                   a-hint syn editable-after editable-after-supplied-p)))
+      (when (and (buffer-live-p bb) (eq bb ab))
+        (setq bb (omnidiff-dual--make-ephemeral-buffer
+                  'before disp
+                  (with-current-buffer bb
+                    (save-restriction
+                      (widen)
+                      (buffer-substring-no-properties (point-min) (point-max))))
+                  b-hint syn)
+              bo t))
+      (list bb bo bhb ab ao ahb can-ed))))
+
 ;;;###autoload
-(cl-defun omnidiff-dual-open (&key before-path after-path before-source after-source before-buffer after-buffer
-                                   before-label after-label display-path json-diff preset
-                                   (whole-updates omnidiff-whole-updates) (paint-reindent-moves omnidiff-paint-reindent-moves)
-                                   (editable-after nil editable-after-supplied-p) initial-side initial-line nav-callbacks reuse-session)
+(cl-defun omnidiff-dual-open
+    (&key before-path after-path before-source after-source before-buffer after-buffer
+          before-label after-label display-path json-diff preset
+          (whole-updates omnidiff-whole-updates)
+          (paint-reindent-moves omnidiff-paint-reindent-moves)
+          (editable-after nil editable-after-supplied-p)
+          initial-side initial-line nav-callbacks reuse-session)
   "Open or update a native Dual Semantic Source Viewer session."
-  (let* ((reusing (and (omnidiff-dual--session-p reuse-session) (memq reuse-session omnidiff-dual--sessions)))
+  (let* ((reusing (and (omnidiff-dual--session-p reuse-session)
+                       (memq reuse-session omnidiff-dual--sessions)))
          (s (if reusing reuse-session
-              (make-omnidiff-dual--session :id (cl-incf omnidiff-dual--next-id) :layout omnidiff-dual-layout :show-minimap omnidiff-dual-show-minimap
-                                           :show-syntax t :show-cross-highlight omnidiff-dual-highlight-counterpart :show-link-map omnidiff-dual-show-link-map)))
+              (make-omnidiff-dual--session
+               :id (cl-incf omnidiff-dual--next-id)
+               :layout omnidiff-dual-layout
+               :show-minimap omnidiff-dual-show-minimap
+               :show-syntax t
+               :show-cross-highlight omnidiff-dual-highlight-counterpart
+               :show-link-map omnidiff-dual-show-link-map)))
          (eff-preset (or preset 'default))
-         (disp (cond ((and (stringp display-path) (not (string-empty-p display-path))) display-path)
-                     ((and (stringp after-path) (not (string-empty-p after-path)) (not (string= after-path "/dev/null"))) (file-name-nondirectory after-path))
-                     ((and (stringp before-path) (not (string-empty-p before-path)) (not (string= before-path "/dev/null"))) (file-name-nondirectory before-path))
-                     ((buffer-live-p after-buffer) (buffer-name after-buffer)) ((buffer-live-p before-buffer) (buffer-name before-buffer)) (t "diff")))
-         (b-hint (omnidiff-engine-pick-path-hint before-path display-path after-path)) (a-hint (omnidiff-engine-pick-path-hint after-path display-path before-path))
+         (disp (omnidiff-dual--resolve-display-name
+                display-path before-path after-path before-buffer after-buffer))
+         (b-hint (omnidiff-engine-pick-path-hint before-path display-path after-path))
+         (a-hint (omnidiff-engine-pick-path-hint after-path display-path before-path))
          new-bb new-bo new-ab new-ao swapped dkills committed)
-    (when (and (null after-buffer) editable-after (od--real-file-p after-path) (file-writable-p after-path))
-      ;; A clean visiting buffer can have been saved since Overview took
-      ;; its snapshot.  Never stamp old JSON with the new buffer's tick.
-      (let* ((visiting (find-buffer-visiting after-path))
-             (dirty (and visiting (buffer-modified-p visiting))))
-        (when (or dirty (and json-diff (stringp after-source)))
-          ;; Let Emacs handle external changes *before* comparing content.
-          ;; Reuse the same buffer below; never reload unsaved edits.
-          (setq after-buffer (if dirty visiting (find-file-noselect after-path)))
-          (unless (and (not dirty)
-                       (od--ww after-buffer
-                         (equal (od--strip-bom after-source)
-                                (od--strip-bom (buffer-substring-no-properties (point-min) (point-max))))))
-            (setq after-source nil json-diff nil)))))
-    (cl-flet ((acq (side gbuf src path enc hint syn ed ed-sup)
-                (cond ((buffer-live-p gbuf) (list gbuf nil (od--buf-bom-stripped-p gbuf) (when (eq side 'after) (if ed-sup (and ed t) t))))
-                      ((and (eq side 'after) ed (od--real-file-p path) (file-writable-p path)) (let ((b (find-file-noselect path))) (list b nil (od--buf-bom-stripped-p b) t)))
-                      (t (let ((txt (cond ((stringp src) src) ((stringp path) (omnidiff-engine-read-file-decoded path enc)) (t ""))))
-                           (list (od--make-ephem-buf side disp txt hint syn) t (od--str-bom-p txt) nil)))))
-              (kill-all (bs) (dolist (b bs) (when (buffer-live-p b) (kill-buffer b)))))
-      (unwind-protect
-          (progn
-            (when reusing
-              (cl-incf (od--s s request-seq)) (omnidiff-dual--cancel-timer s 'live)
-              (when-let* ((p (od--s s active-proc))) (when (process-live-p p) (delete-process p)) (setf (od--s s active-proc) nil))
-              (omnidiff-dual--clear-focus-overlays s))
-            (pcase-let* ((`(,rdiff ,bbom ,abom) (omnidiff-dual--resolve-input-diff s before-path after-path before-source after-source before-buffer after-buffer
-                                                                                   b-hint a-hint disp json-diff eff-preset whole-updates paint-reindent-moves))
-                         (syn (od--s s show-syntax))
-                         (`(,bb ,bo ,bhb ,_) (acq 'before before-buffer before-source before-path (and rdiff (od--js (od--jd rdiff before) encoding)) b-hint syn nil nil))
-                         (`(,ab ,ao ,ahb ,can-ed) (acq 'after after-buffer after-source after-path (and rdiff (od--js (od--jd rdiff after) encoding))
-                                                       a-hint syn editable-after editable-after-supplied-p)))
-              (setq new-bb bb new-bo bo new-ab ab new-ao ao)
-              (when (and (buffer-live-p new-bb) (eq new-bb new-ab))
-                (setq new-bb (od--make-ephem-buf 'before disp (od--ww new-bb (buffer-substring-no-properties (point-min) (point-max))) b-hint syn) new-bo t))
-              (od--ss s display-path disp preset eff-preset whole-updates (and whole-updates t) paint-reindent-moves (and paint-reindent-moves t)
-                      editable-after-p (and can-ed t) editing-p nil nav-callbacks nav-callbacks)
-              (unless (memq s omnidiff-dual--sessions) (push s omnidiff-dual--sessions)) (setq swapped t)
-              (let* ((ob (od--s s before-pane)) (oa (od--s s after-pane)) (obb (od--p ob buf)) (oab (od--p oa buf))
-                     (sb (and reusing (eq new-bb obb))) (sa (and reusing (eq new-ab oab))))
-                (when reusing
-                  (dolist (sp (list (list sb ob obb new-ab) (list sa oa oab new-bb)))
-                    (unless (nth 0 sp) (when (and (od--p (nth 1 sp) owns-buf-p) (buffer-live-p (nth 2 sp)) (not (eq (nth 2 sp) (nth 3 sp)))) (push (nth 2 sp) dkills))
-                            (od--detach-pane (nth 1 sp) nil t))))
-                (cl-flet ((inst (side op same buf owns path lbl hbom)
-                            (if same
-                                (progn (od--ps op path path label lbl has-bom (and hbom t) header-cache nil) (od--clear-ovs buf)
-                                       (with-current-buffer buf
-                                         (when (eq side 'after) (remove-hook 'after-change-functions #'od--on-after-change t)
-                                               (if (od--s s editable-after-p) (add-hook 'after-save-hook #'omnidiff-dual--on-after-save nil t)
-                                                 (remove-hook 'after-save-hook #'omnidiff-dual--on-after-save t)))
-                                         (setq buffer-read-only t) (omnidiff-dual-edit-mode -1) (omnidiff-dual-mode 1)))
-                              (let ((p (make-omnidiff-dual--pane :buf buf :win (when reusing (od--p op win)) :owns-buf-p (and owns t) :path path :label lbl :has-bom (and hbom t))))
-                                (if (eq side 'before) (setf (od--s s before-pane) p) (setf (od--s s after-pane) p))
-                                (with-current-buffer buf
-                                  (when (and (omnidiff-dual--session-p omnidiff-dual--session) (not (eq omnidiff-dual--session s)))
-                                    (save-current-buffer (od--teardown omnidiff-dual--session nil nil)))
-                                  (let ((ro buffer-read-only) (ln (bound-and-true-p display-line-numbers-mode)) (hll (local-variable-p 'header-line-format)) (hl header-line-format)
-                                        (fl (bound-and-true-p font-lock-mode)) (hlc (face-remap-add-relative 'header-line 'omnidiff-dual-header-meta))
-                                        (hlic (when (facep 'header-line-inactive) (face-remap-add-relative 'header-line-inactive 'omnidiff-dual-header-meta))))
-                                    (setq-local omnidiff-dual--session s omnidiff-dual--side side header-line-format '(:eval (omnidiff-dual--header-line)))
-                                    (unless ln (display-line-numbers-mode 1))
-                                    (setf (od--p p orig-state) (list :read-only ro :line-numbers ln :header-line-local-p hll :header-line hl
-                                                                     :font-lock fl :hl-remap-cookie hlc :hl-inactive-remap-cookie hlic))
-                                    (unless (od--s s show-syntax) (ignore-errors (when (bound-and-true-p font-lock-mode) (font-lock-mode -1)) (font-lock-unfontify-buffer)))
-                                    (setq buffer-read-only t) (omnidiff-dual-edit-mode -1) (omnidiff-dual-mode 1)
-                                    (dolist (h od--pane-hooks) (add-hook (car h) (cdr h) nil t))
-                                    (when (and (eq side 'after) (od--s s editable-after-p)) (add-hook 'after-save-hook #'omnidiff-dual--on-after-save nil t))))))))
-                  (inst 'before ob sb new-bb new-bo before-path (or before-label (if (equal before-path "/dev/null") "/dev/null" disp)) (or bhb bbom))
-                  (inst 'after oa sa new-ab new-ao after-path (or after-label (if (equal after-path "/dev/null") "/dev/null" disp)) (or ahb abom)))
-                (if reusing (omnidiff-dual--apply-layout s)
-                  (od--ws s (id before-pane after-pane active-side saved-winconf saved-winconf-tab created-tab-p created-tab-frame created-tab-id)
-                    (setf saved-winconf (current-window-configuration))
-                    (when (and (not (eq omnidiff-dual-window-setup 'new-tab)) (bound-and-true-p tab-bar-mode))
-                      (when-let* ((cur (assq 'current-tab (tab-bar-tabs (selected-frame))))) (setcdr cur (cons (cons 'omnidiff-dual-winconf-id id) (cdr cur))) (setf saved-winconf-tab id)))
-                    (cond ((eq omnidiff-dual-window-setup 'new-tab)
-                           (tab-bar-new-tab) (let* ((fr (selected-frame)) (cur (assq 'current-tab (tab-bar-tabs fr))))
-                                               (when cur (setcdr cur (cons (cons 'omnidiff-dual-tab-id id) (cdr cur)))) (setf created-tab-p t created-tab-frame fr created-tab-id id))
-                           (omnidiff-dual--apply-layout s))
-                          ((functionp omnidiff-dual-window-setup)
-                           (let* ((b1 (od--p before-pane buf)) (a1 (od--p after-pane buf)) (res (funcall omnidiff-dual-window-setup b1 a1 s)))
-                             (if (and (consp res) (window-live-p (car res)) (window-live-p (cdr res))) (setf (od--p before-pane win) (car res) (od--p after-pane win) (cdr res))
-                               (setf (od--p before-pane win) (get-buffer-window b1) (od--p after-pane win) (get-buffer-window a1)))
-                             (when-let* ((w (omnidiff-dual--side-win s active-side))) (when (window-live-p w) (select-window w)))))
-                          (t (omnidiff-dual--apply-layout s))))))
-              (omnidiff-dual--apply-diff s rdiff nil initial-side initial-line bbom abom) (setq committed t) (kill-all dkills) s))
-        (unless committed
-          (if (or (not reusing) swapped)
-              (progn (when (or swapped (omnidiff-dual-session-before-buf s) (omnidiff-dual-session-after-buf s) (od--s s created-tab-p) (od--s s saved-winconf)) (od--teardown s nil t))
-                     (setq omnidiff-dual--sessions (delq s omnidiff-dual--sessions)) (kill-all (nconc dkills (list (when new-bo new-bb) (when new-ao new-ab))))
-                     (let ((d (od--s s tmpdir))) (setf (od--s s tmpdir) nil) (when (and d (file-directory-p d)) (ignore-errors (delete-directory d t)))))
-            (kill-all (list (when (and new-bo (not (eq new-bb (omnidiff-dual-session-before-buf s)))) new-bb)
-                            (when (and new-ao (not (eq new-ab (omnidiff-dual-session-after-buf s)))) new-ab)))))))))
+    (when (and (null after-buffer) editable-after
+               (omnidiff-dual--real-file-p after-path) (file-writable-p after-path))
+      (pcase-let ((`(,abuf ,asrc ,ajdiff)
+                   (omnidiff-dual--check-stale-after-cache
+                    after-path after-source json-diff)))
+        (setq after-buffer abuf after-source asrc json-diff ajdiff)))
+    (unwind-protect
+        (progn
+          (when reusing (omnidiff-dual--prepare-reuse s))
+          (pcase-let* ((`(,rdiff ,bbom ,abom)
+                        (omnidiff-dual--resolve-input-diff
+                         s before-path after-path before-source after-source
+                         before-buffer after-buffer b-hint a-hint disp json-diff
+                         eff-preset whole-updates paint-reindent-moves))
+                       (`(,bb ,bo ,bhb ,ab ,ao ,ahb ,can-ed)
+                        (omnidiff-dual--acquire-pair-buffers
+                         s disp rdiff before-buffer before-source before-path b-hint
+                         after-buffer after-source after-path a-hint
+                         editable-after editable-after-supplied-p)))
+            (setq new-bb bb new-bo bo new-ab ab new-ao ao)
+            (setf (omnidiff-dual--session-display-path s) disp
+                  (omnidiff-dual--session-preset s) eff-preset
+                  (omnidiff-dual--session-whole-updates s) (and whole-updates t)
+                  (omnidiff-dual--session-paint-reindent-moves s) (and paint-reindent-moves t)
+                  (omnidiff-dual--session-editable-after-p s) (and can-ed t)
+                  (omnidiff-dual--session-editing-p s) nil
+                  (omnidiff-dual--session-nav-callbacks s) nav-callbacks)
+            (unless (memq s omnidiff-dual--sessions) (push s omnidiff-dual--sessions))
+            (setq swapped t
+                  dkills (omnidiff-dual--attach-open-panes
+                          s reusing disp new-bb new-bo before-path before-label (or bhb bbom)
+                          new-ab new-ao after-path after-label (or ahb abom)))
+            (omnidiff-dual--apply-diff s rdiff nil initial-side initial-line bbom abom)
+            (setq committed t)
+            (omnidiff-dual--kill-buffers dkills)
+            s))
+      (unless committed
+        (omnidiff-dual--rollback-open
+         s reusing swapped dkills new-bb new-bo new-ab new-ao)))))
 
 (provide 'omnidiff-dual)
 ;;; omnidiff-dual.el ends here

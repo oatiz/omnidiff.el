@@ -48,7 +48,7 @@
   (omnidiff-json-range-start-row (omnidiff-json-hunk-range hunk)))
 
 (defun omnidiff-inspect--line (session side row)
-  (od--pane-line-str (omnidiff-dual--pane session side) row))
+  (omnidiff-dual-pane-line-string (omnidiff-dual--pane session side) row))
 
 (defun omnidiff-inspect--span (session side range)
   "Return single-line RANGE's absolute character bounds, or nil."
@@ -57,7 +57,7 @@
     (when-let* ((_ (= row (omnidiff-json-range-end-row range)))
                 (line (omnidiff-inspect--line session side row))
                 (_ (<= (omnidiff-json-range-end-col range) (string-bytes line)))
-                (span (od--range-row-char-span range row line)))
+                (span (omnidiff-engine-range-row-char-span range row line t)))
       (cons (+ (aref starts row) (car span)) (+ (aref starts row) (cdr span))))))
 
 (defun omnidiff-inspect--text (session side hunk)
@@ -80,7 +80,8 @@
               (header (omnidiff-inspect--line session side ref))
               (_ (not (string-blank-p header)))
               (line (omnidiff-inspect--line session side row))
-              (span (od--range-row-char-span (omnidiff-json-hunk-range hunk) row line)))
+              (span (omnidiff-engine-range-row-char-span
+                     (omnidiff-json-hunk-range hunk) row line t)))
     (list header (- row ref) (substring line 0 (car span)) (substring line (cdr span)))))
 
 (defun omnidiff-inspect--updates (session)
@@ -112,8 +113,6 @@
                                    (back (omnidiff-dual--token-target session 'after a))
                                    (_ (equal back (cdr key))))
                          (pair b a nil)))) by-range)
-          ;; Context is only a fallback.  Don't copy prefixes and suffixes
-          ;; for updates that the engine already pairs in both directions.
           (maphash (lambda (key h)
                      (unless (gethash h peers)
                        (when-let* ((side (car key)) (ctx (omnidiff-inspect--context-key session side h)))
@@ -132,7 +131,9 @@
          (target (omnidiff-engine-map-row (omnidiff-dual--session-alignment session) side row))
          (line (omnidiff-inspect--line session other target)))
     (pcase (cl-loop for h across (omnidiff-inspect--hunks session side)
-                    when (and (= row (omnidiff-inspect--row h)) (eq op (omnidiff-json-hunk-operation h))) collect h)
+                    when (and (= row (omnidiff-inspect--row h))
+                              (eq op (omnidiff-json-hunk-operation h)))
+                    collect h)
       (`(,first ,last)
        (when-let* ((left (omnidiff-inspect--span session side (omnidiff-json-hunk-range first)))
                    (right (omnidiff-inspect--span session side (omnidiff-json-hunk-range last))))
@@ -141,9 +142,12 @@
              (widen)
              (pcase-let ((`(,a . ,b) left) (`(,c . ,d) right))
                (when (and line (omnidiff-syntax-wrapper-p a b c d)
-                          (equal line (concat (buffer-substring-no-properties (save-excursion (goto-char a) (pos-bol)) a)
-                                              (buffer-substring-no-properties b c)
-                                              (buffer-substring-no-properties d (save-excursion (goto-char d) (pos-eol))))))
+                          (equal line
+                                 (concat (buffer-substring-no-properties
+                                          (save-excursion (goto-char a) (pos-bol)) a)
+                                         (buffer-substring-no-properties b c)
+                                         (buffer-substring-no-properties
+                                          d (save-excursion (goto-char d) (pos-eol))))))
                  (list first last (buffer-substring-no-properties b c)))))))))))
 
 (defun omnidiff-inspect--argument (session side range)
@@ -160,14 +164,46 @@
          (data (omnidiff-dual--session-json-diff session))
          (js (if (eq side 'before) (omnidiff-json-diff-before data) (omnidiff-json-diff-after data)))
          (hit (omnidiff-engine-hunk-at js (car rc) (cdr rc) (null direction))))
-    (cond (hit (mod (+ (cl-position hit hunks) (or direction 0)) (length hunks)))
-          ((not direction) (user-error "No change on this line; use . or , to find a token"))
-          (t (let ((next (cl-position-if
-                          (lambda (h) (let ((row (omnidiff-inspect--row h)))
-                                        (or (> row (car rc))
-                                            (and (= row (car rc))
-                                                 (> (omnidiff-json-range-start-col (omnidiff-json-hunk-range h)) (cdr rc)))))) hunks)))
-               (mod (+ (or next 0) (if (< direction 0) -1 0)) (length hunks)))))))
+    (let ((n (length hunks)))
+      (cond
+       (hit
+        (let* ((hr (omnidiff-json-hunk-range hit))
+               (hsr (omnidiff-json-range-start-row hr)) (hsc (omnidiff-json-range-start-col hr))
+               (her (omnidiff-json-range-end-row hr)) (hec (omnidiff-json-range-end-col hr))
+               (lo 0) (hi n))
+          (while (< lo hi)
+            (let* ((m (/ (+ lo hi) 2))
+                   (r (omnidiff-json-hunk-range (aref hunks m)))
+                   (sr (omnidiff-json-range-start-row r)) (sc (omnidiff-json-range-start-col r))
+                   (er (omnidiff-json-range-end-row r)))
+              (if (or (< sr hsr)
+                      (and (= sr hsr)
+                           (or (< sc hsc)
+                               (and (= sc hsc)
+                                    (or (< er her)
+                                        (and (= er her) (< (omnidiff-json-range-end-col r) hec)))))))
+                  (setq lo (1+ m))
+                (setq hi m))))
+          (let ((pos (cl-loop for i from lo below n
+                              for h = (aref hunks i)
+                              if (eq h hit) return i
+                              else do (let ((r (omnidiff-json-hunk-range h)))
+                                        (when (or (> (omnidiff-json-range-start-row r) hsr)
+                                                  (and (= (omnidiff-json-range-start-row r) hsr)
+                                                       (> (omnidiff-json-range-start-col r) hsc)))
+                                          (cl-return nil))))))
+            (mod (+ (or pos (cl-position hit hunks)) (or direction 0)) n))))
+       ((not direction) (user-error "No change on this line; use . or , to find a token"))
+       (t
+        (let ((lo 0) (hi n) (row (car rc)) (col (cdr rc)))
+          (while (< lo hi)
+            (let* ((m (/ (+ lo hi) 2))
+                   (r (omnidiff-json-hunk-range (aref hunks m)))
+                   (hr (omnidiff-json-range-start-row r)))
+              (if (or (> hr row) (and (= hr row) (> (omnidiff-json-range-start-col r) col)))
+                  (setq hi m)
+                (setq lo (1+ m)))))
+          (mod (+ (if (< lo n) lo 0) (if (< direction 0) -1 0)) n)))))))
 
 (defun omnidiff-inspect--goto (session side index)
   (let* ((hunks (omnidiff-inspect--hunks session side)) (h (aref hunks index))
@@ -181,7 +217,9 @@
       (setf (omnidiff-dual--session-last-jump session) nil)
       (omnidiff-dual--sync-focus-and-counterpart session)
       (message "%s token %d/%d · i: inspect%s" (omnidiff-json-hunk-operation h) (1+ index) (length hunks)
-               (if (omnidiff-dual-session-editable-after-p session) " · r reverts the whole change stop" "")))))
+               (if (omnidiff-dual-session-editable-after-p session)
+                   " · r reverts the whole change stop"
+                 "")))))
 
 (defun omnidiff-inspect--step (direction)
   (let* ((s (omnidiff-dual-active-session)) (side omnidiff-dual--side)
@@ -198,13 +236,11 @@
   "Visit the preceding raw token on this side."
   (interactive) (omnidiff-inspect--step -1))
 
-;;; Read-only comparison window
-
 (defun omnidiff-inspect--example (session side row ranges &optional compact)
   "Return a source line with RANGES marked.  Omit side labels if COMPACT."
   (when-let* ((line (omnidiff-inspect--line session side row)))
     (dolist (r ranges)
-      (when-let* ((span (od--range-row-char-span r row line)))
+      (when-let* ((span (omnidiff-engine-range-row-char-span r row line t)))
         (add-face-text-property (car span) (cdr span)
                                 (if (eq side omnidiff-inspect--side) 'omnidiff-dual-token-active
                                   'omnidiff-dual-token-counterpart) nil line)))
@@ -217,8 +253,10 @@
   (let* ((b (omnidiff-json-range-start-row left)) (a (omnidiff-json-range-start-row right))
          (start (- (min 3 b a)))
          (pairs (cl-loop for i from start below (+ start 5) collect
-                         (cons (omnidiff-inspect--example session 'before (+ b i) (when (zerop i) (list left)) t)
-                               (omnidiff-inspect--example session 'after (+ a i) (when (zerop i) (list right)) t))))
+                         (cons (omnidiff-inspect--example
+                                session 'before (+ b i) (when (zerop i) (list left)) t)
+                               (omnidiff-inspect--example
+                                session 'after (+ a i) (when (zerop i) (list right)) t))))
          (width (max 14 (- (/ (window-body-width) 2) 2)
                      (cl-loop for (l . _) in pairs maximize (string-width (or l "")))))
          (wide (and (not (cl-loop for (l . r) in pairs thereis (string-search "\t" (concat l r))))
@@ -238,12 +276,16 @@
   "Describe this token in BEFORE to AFTER order, regardless of the origin pane."
   (let* ((s omnidiff-inspect--session) (side omnidiff-inspect--side)
          (hunks (omnidiff-inspect--hunks s side)) (h (aref hunks omnidiff-inspect--current))
-         (op (omnidiff-json-hunk-operation h)) (r (omnidiff-json-hunk-range h)) (row (omnidiff-inspect--row h))
+         (op (omnidiff-json-hunk-operation h))
+         (r (omnidiff-json-hunk-range h))
+         (row (omnidiff-inspect--row h))
          (match (and (eq op 'update) (gethash h (omnidiff-inspect--updates s))))
          (group (and match (gethash (cadr match) (gethash 'groups (omnidiff-dual--session-inspect-index s)))))
          (wrapper (and (memq op '(insert delete)) (omnidiff-inspect--wrapper s side h)))
          (target (if match (omnidiff-json-hunk-range (car match))
-                   (omnidiff-dual--token-target s side h (omnidiff-dual--find-stop-at s side row (omnidiff-json-range-start-col r)))))
+                   (omnidiff-dual--token-target
+                    s side h (omnidiff-dual--find-stop-at
+                              s side row (omnidiff-json-range-start-col r)))))
          (peer (if wrapper (omnidiff-engine-map-row (omnidiff-dual--session-alignment s) side row)
                  (omnidiff-json-range-start-row target)))
          (left (if (eq side 'before) r target)) (right (if (eq side 'after) r target))
@@ -255,19 +297,29 @@
     (cond (wrapper (insert " outer call"))
           ((and to (/= from to))
            (insert (format " · %s · argument %d → %d" (omnidiff-inspect--text s side h) from to)))
-          ((and (eq op 'move) (eq (omnidiff-json-diff-summary (omnidiff-dual--session-json-diff s)) 'refactor-moved-only))
+          ((and (eq op 'move)
+                (eq (omnidiff-json-diff-summary (omnidiff-dual--session-json-diff s))
+                    'refactor-moved-only))
            (insert " only"))
           ((nth 2 match) (insert " · matching context, inferred"))
           ((and (eq op 'move) (not (omnidiff-engine-range-last-row target))) (insert " · target line only")))
-    (insert (propertize (format "     %s token %d/%d\n" (upcase (symbol-name side)) (1+ omnidiff-inspect--current) (length hunks)) 'face 'shadow))
+    (insert (propertize (format "     %s token %d/%d\n"
+                                (upcase (symbol-name side))
+                                (1+ omnidiff-inspect--current)
+                                (length hunks))
+                        'face 'shadow))
     (cond
      ((and wrapper omnidiff-inspect--expanded)
       (insert "  Unchanged argument   " (propertize (nth 2 wrapper) 'face 'omnidiff-dual-token-related) "\n"))
      (omnidiff-inspect--expanded (omnidiff-inspect--aligned s left right))
      (t (dolist (which '(before after))
           (let* ((here (eq which side)) (line (if here row peer))
-                 (ranges (cond ((and wrapper here) (mapcar #'omnidiff-json-hunk-range (list (car wrapper) (cadr wrapper))))
-                               (here (list r)) ((and (not wrapper) (omnidiff-engine-range-last-row target)) (list target)))))
+                 (ranges (cond ((and wrapper here)
+                                (mapcar #'omnidiff-json-hunk-range
+                                        (list (car wrapper) (cadr wrapper))))
+                               (here (list r))
+                               ((and (not wrapper) (omnidiff-engine-range-last-row target))
+                                (list target)))))
             (when-let* ((example (omnidiff-inspect--example s which line ranges))) (insert example "\n"))))))
     (when (and (cdr group) (not omnidiff-inspect--skip))
       (insert (format "  %d identical substitutions · %s → %s   s: skip this pair\n"
@@ -285,13 +337,19 @@
          (peers (and omnidiff-inspect--skip (omnidiff-inspect--updates s)))
          (n (length hs))
          (next (cl-loop for k from 1 to n for i = (mod (+ omnidiff-inspect--current (* step k)) n)
-                        unless (and peers (equal (cadr (gethash (aref hs i) peers)) omnidiff-inspect--skip)) return i)))
+                        unless (and peers
+                                    (equal (cadr (gethash (aref hs i) peers))
+                                           omnidiff-inspect--skip))
+                        return i)))
     (unless next (user-error "All tokens match this substitution"))
     (setq omnidiff-inspect--current next omnidiff-inspect--expanded nil)
     (omnidiff-inspect--render)))
 
 (defun omnidiff-inspect-next () "Preview the next token." (interactive) (omnidiff-inspect--advance 1))
-(defun omnidiff-inspect-previous () "Preview the preceding token." (interactive) (omnidiff-inspect--advance -1))
+(defun omnidiff-inspect-previous ()
+  "Preview the preceding token."
+  (interactive)
+  (omnidiff-inspect--advance -1))
 (defun omnidiff-inspect-expand () "Toggle local context or isolate the wrapped expression."
   (interactive)
   (setq omnidiff-inspect--expanded (not omnidiff-inspect--expanded))

@@ -17,6 +17,7 @@
 
 ;;; Code:
 
+(require 'omnidiff-core-test)
 (require 'omnidiff-theme-test)
 (require 'omnidiff-engine-test)
 (require 'omnidiff-syntax-test)
@@ -26,6 +27,8 @@
 (require 'omnidiff-image-test)
 (require 'omnidiff-git-test)
 (require 'omnidiff-magit-test)
+
+(require 'omnidiff-audit)
 
 (provide 'omnidiff-test)
 ;;; omnidiff-test.el ends here

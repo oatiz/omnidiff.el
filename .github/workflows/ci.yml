@@ -16,5 +16,5 @@ jobs:
       - uses: purcell/setup-emacs@master
         with:
           version: ${{ matrix.emacs_version }}
-      - name: Byte-compile (warnings as errors) and run ERT test suite
-        run: make test
+      - name: Build native core, byte-compile, audit structure, and run ERT suite
+        run: make core && make test && make audit
